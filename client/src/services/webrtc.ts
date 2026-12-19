@@ -213,17 +213,22 @@ export class Peer {
         if (!this.pc) {
             this.createPeerConnection();
         }
-        if (!this.pc) return;
+        const pc = this.pc;
+        if (!pc) return;
 
         try {
             console.log('[WebRTC] received offer', {
                 sessionId: this.sessionId,
                 peerId: this.peerId,
             });
-            await this.pc.setRemoteDescription(offer);
+            await pc.setRemoteDescription(offer);
+            if (this.pc !== pc) return;
             await this.flushPendingCandidates();
-            const answer = await this.pc.createAnswer();
-            await this.pc.setLocalDescription(answer);
+            if (this.pc !== pc) return;
+            const answer = await pc.createAnswer();
+            if (this.pc !== pc) return;
+            await pc.setLocalDescription(answer);
+            if (this.pc !== pc) return;
 
             console.log('[WebRTC] sending answer', {
                 sessionId: this.sessionId,
@@ -236,33 +241,39 @@ export class Peer {
                 sdp: answer.sdp ?? '',
             });
         } catch (error) {
+            if (this.pc !== pc) return;
             console.error('Failed to handle offer:', error);
         }
     }
 
     async HandleAnswer(answer: RTCSessionDescriptionInit): Promise<void> {
-        if (!this.pc) return;
+        const pc = this.pc;
+        if (!pc) return;
 
         try {
             console.log('[WebRTC] received answer', {
                 sessionId: this.sessionId,
                 peerId: this.peerId,
             });
-            await this.pc.setRemoteDescription(answer);
+            await pc.setRemoteDescription(answer);
+            if (this.pc !== pc) return;
             await this.flushPendingCandidates();
+            if (this.pc !== pc) return;
         } catch (error) {
+            if (this.pc !== pc) return;
             console.error('Failed to handle answer:', error);
         }
     }
 
     async HandleCandidate(candidate: RTCIceCandidateInit | RTCIceCandidate): Promise<void> {
-        if (!this.pc) return;
+        const pc = this.pc;
+        if (!pc) return;
 
         try {
             const normalized = candidate instanceof RTCIceCandidate ? candidate.toJSON() : candidate;
             if (!normalized?.candidate) return;
 
-            if (!this.pc.remoteDescription) {
+            if (!pc.remoteDescription) {
                 console.log('[WebRTC] queue remote ICE candidate until remote description', {
                     sessionId: this.sessionId,
                     peerId: this.peerId,
@@ -275,8 +286,10 @@ export class Peer {
                 sessionId: this.sessionId,
                 peerId: this.peerId,
             });
-            await this.pc.addIceCandidate(new RTCIceCandidate(normalized));
+            await pc.addIceCandidate(new RTCIceCandidate(normalized));
+            if (this.pc !== pc) return;
         } catch (error) {
+            if (this.pc !== pc) return;
             console.error('Failed to add ICE candidate', error);
         }
     }
@@ -310,10 +323,13 @@ export class Peer {
     }
 
     private async createOffer() {
-        if (!this.pc) return;
+        const pc = this.pc;
+        if (!pc) return;
         try {
-            const offer = await this.pc.createOffer();
-            await this.pc.setLocalDescription(offer);
+            const offer = await pc.createOffer();
+            if (this.pc !== pc) return;
+            await pc.setLocalDescription(offer);
+            if (this.pc !== pc) return;
             console.log('[WebRTC] sending offer', {
                 sessionId: this.sessionId,
                 peerId: this.peerId,
@@ -325,6 +341,7 @@ export class Peer {
                 sdp: offer.sdp ?? '',
             });
         } catch (error) {
+            if (this.pc !== pc) return;
             console.error('Failed to create offer:', error);
         }
     }
@@ -341,7 +358,8 @@ export class Peer {
     }
 
     private async flushPendingCandidates(): Promise<void> {
-        if (!this.pc || !this.pc.remoteDescription || this.pendingCandidates.length === 0) {
+        const pc = this.pc;
+        if (!pc || !pc.remoteDescription || this.pendingCandidates.length === 0) {
             return;
         }
 
@@ -349,13 +367,16 @@ export class Peer {
         this.pendingCandidates = [];
 
         for (const candidate of candidates) {
+            if (this.pc !== pc) return;
             try {
                 console.log('[WebRTC] flush queued ICE candidate', {
                     sessionId: this.sessionId,
                     peerId: this.peerId,
                 });
-                await this.pc.addIceCandidate(new RTCIceCandidate(candidate));
+                await pc.addIceCandidate(new RTCIceCandidate(candidate));
+                if (this.pc !== pc) return;
             } catch (error) {
+                if (this.pc !== pc) return;
                 console.error('Failed to flush ICE candidate', error);
             }
         }
