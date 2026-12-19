@@ -145,3 +145,31 @@ test('requestConsent with an already-aborted signal resolves false without addin
   assert.equal(accepted, false);
   assert.equal(getItems().length, 0);
 });
+
+test('completion and abort release chunk references immediately', async () => {
+  const { FileDigester } = await vite.ssrLoadModule('/src/services/files.ts');
+  const complete = new FileDigester({ name: 'ok', size: 2 });
+  complete.unchunk(new Blob(['a']));
+  complete.unchunk(new Blob(['b']));
+  assert.equal(complete.buffer.length, 0);
+  assert.equal(await (await complete.done).blob.text(), 'ab');
+
+  const partial = new FileDigester({ name: 'partial', size: 2 });
+  partial.unchunk(new Blob(['a']));
+  partial.abort();
+  await assert.rejects(partial.done, /aborted/);
+  assert.equal(partial.buffer.length, 0);
+});
+
+test('dismiss releases the last download while the peer stays open', async t => {
+  const { sender, receiver } = pair(t);
+  sender.sendFiles([new File(['data'], 'sample')]);
+  await tick();
+  getItems()[0].decide(true);
+  await tick();
+  assert.equal(receiver.fileTransfer.digester, null);
+  assert.equal(await getItems()[0].received.blob.text(), 'data');
+  remove(getItems()[0]);
+  assert.equal(getItems().length, 0);
+  assert.equal(receiver.dc.readyState, 'open');
+});
