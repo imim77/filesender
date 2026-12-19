@@ -182,6 +182,7 @@ export class WebRTCController {
   private handleIncomingOffer(msg: OfferMessage): void {
     const peerId = msg.peer.id;
     const sessionId = msg.sessionId;
+    if (typeof sessionId !== 'string' || !sessionId.trim()) return;
 
     const existingPeer = this.peerConnections.get(peerId);
     if (existingPeer) {
@@ -198,13 +199,13 @@ export class WebRTCController {
 
   private handleIncomingAnswer(msg: AnswerMessage): void {
     const peer = this.peerConnections.get(msg.peer.id);
-    if (!peer) return;
+    if (!peer || peer.sessionId !== msg.sessionId) return;
     void peer.HandleAnswer({ type: 'answer', sdp: msg.sdp });
   }
 
   private handleIncomingCandidate(msg: Extract<WsServerMessage, { type: 'CANDIDATE' }>): void {
     const peer = this.peerConnections.get(msg.peer.id);
-    if (!peer || !msg.candidate) return;
+    if (!peer || peer.sessionId !== msg.sessionId || !msg.candidate) return;
     void peer.HandleCandidate(msg.candidate);
   }
 
