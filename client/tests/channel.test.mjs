@@ -14,6 +14,7 @@ function setup() {
   const sent = [];
   const peer = new Peer({
     signaling: {}, peerId: 'remote', sessionId: 'session',
+    requestConsent: async () => false, onFileReceived: () => {},
     onConnectionStateChange: state => states.push(state),
   });
   peer.pc = { connectionState: 'connected' };
@@ -56,6 +57,7 @@ test('already-open incoming data channel updates readiness, flushes deferred fil
   const sent = [];
   const peer = new Peer({
     signaling: {}, peerId: 'remote', sessionId: 'session',
+    requestConsent: async () => false, onFileReceived: () => {},
     onConnectionStateChange: state => states.push(state),
   });
   peer.pc = { connectionState: 'connected' };
@@ -76,6 +78,7 @@ test('does not buffer files when peer is closed or destroyed', () => {
   const sent = [];
   const peer = new Peer({
     signaling: {}, peerId: 'remote', sessionId: 'session',
+    requestConsent: async () => false, onFileReceived: () => {},
   });
   peer.pc = { connectionState: 'closed', close() {} };
   peer.sendFiles([new File([], 'closed')]);

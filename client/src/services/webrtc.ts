@@ -1,12 +1,14 @@
-import { FileChunker, FileDigester, type ReceivedFile } from './files';
+import { FileChunker, FileDigester, type FileMeta, type ReceivedFile } from './files';
 import type { IceServerInfo, SignalingConnection } from './signaling';
 
 type TransferMessage =
-    | { type: 'header'; name: string; mime?: string; size: number }
+    | ({ type: 'file-offer'; id: number } & FileMeta)
+    | { type: 'accept' | 'decline' | 'cancel' | 'file-received'; id: number }
     | { type: 'partition'; offset: number }
     | { type: 'partition-received'; offset: number }
-    | { type: 'progress'; progress: number }
-    | { type: 'transfer-complete' };
+    | { type: 'progress'; progress: number };
+
+type RequestConsent = (file: FileMeta, signal: AbortSignal) => Promise<boolean>;
 
 export class Peer {
     pc: RTCPeerConnection | null = null;
@@ -29,10 +31,14 @@ export class Peer {
         peerId,
         sessionId,
         onConnectionStateChange,
+        requestConsent,
+        onFileReceived,
     }: {
         signaling: SignalingConnection;
         peerId: string;
         sessionId: string;
+        requestConsent: RequestConsent;
+        onFileReceived: (file: ReceivedFile) => void;
         onConnectionStateChange?: (state: RTCPeerConnectionState) => void;
     }) {
         this.signaling = signaling;
@@ -43,12 +49,13 @@ export class Peer {
         this.fileTransfer = new FileTransfer({
             peerId,
             sendRaw: (payload) => this.sendData(payload),
-            onFileReceived: (file) => this.handleReceivedFile(file),
+            requestConsent,
+            onFileReceived,
             onProgress: (progress) => {
                 console.log('[WebRTC] transfer progress', { peerId: this.peerId, sessionId: this.sessionId, progress });
             },
             onTransferCompleted: () => {
-                console.log('[WebRTC] transfer completed', { peerId: this.peerId, sessionId: this.sessionId });
+                console.log('[WebRTC] file received by peer', { peerId: this.peerId, sessionId: this.sessionId });
             },
         });
     }
@@ -403,25 +410,6 @@ export class Peer {
         }
     }
 
-    private handleReceivedFile(file: ReceivedFile): void {
-        console.log('[WebRTC] file received', {
-            peerId: this.peerId,
-            sessionId: this.sessionId,
-            name: file.name,
-            size: file.size,
-            mime: file.mime,
-        });
-
-        const url = URL.createObjectURL(file.blob);
-        const anchor = document.createElement('a');
-        anchor.href = url;
-        anchor.download = file.name;
-        anchor.style.display = 'none';
-        document.body.appendChild(anchor);
-        anchor.click();
-        anchor.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-    }
 }
 
 class FileTransfer {
@@ -430,6 +418,11 @@ class FileTransfer {
     onFileReceived?: (file: ReceivedFile) => void;
     onProgress?: (progress: number) => void;
     onTransferCompleted?: () => void;
+
+    private requestConsent: RequestConsent;
+    private incoming?: { id: number; controller: AbortController };
+    private outgoingId = 0;
+    private pending?: { file: File; timer: ReturnType<typeof setTimeout> };
 
     private filesQueue: File[] = [];
     private busy = false;
@@ -440,10 +433,12 @@ class FileTransfer {
     constructor(opts: {
         peerId: string;
         sendRaw: (payload: string | ArrayBuffer) => void;
+        requestConsent: RequestConsent;
         onFileReceived?: (file: ReceivedFile) => void;
         onProgress?: (progress: number) => void;
         onTransferCompleted?: () => void;
     }) {
+        this.requestConsent = opts.requestConsent;
         this.peerId = opts.peerId;
         this.sendRaw = opts.sendRaw;
         this.onFileReceived = opts.onFileReceived;
@@ -475,11 +470,25 @@ class FileTransfer {
             return;
         }
 
+        if (!parsed || typeof parsed !== 'object') return;
         console.log('[WebRTC] transfer message', { peerId: this.peerId, type: parsed.type });
 
         switch (parsed.type) {
-            case 'header':
-                this.onFileHeader(parsed);
+            case 'file-offer':
+                await this.receiveOffer(parsed);
+                return;
+            case 'cancel':
+                if (this.incoming?.id === parsed.id) this.cancelIncoming();
+                return;
+            case 'accept':
+                if (parsed.id !== this.outgoingId || !this.pending) return;
+                await this.startSending(this.pending.file);
+                return;
+            case 'decline':
+                if (parsed.id !== this.outgoingId || !this.pending) return;
+                this.clearPending();
+                console.info('[WebRTC] file declined', this.peerId);
+                await this.dequeueFile();
                 return;
             case 'partition':
                 this.onReceivedPartitionEnd(parsed.offset);
@@ -490,7 +499,8 @@ class FileTransfer {
             case 'progress':
                 this.onDownloadProgress(parsed.progress);
                 return;
-            case 'transfer-complete':
+            case 'file-received':
+                if (parsed.id !== this.outgoingId || !this.chunker?.isFileEnd) return;
                 await this.onTransferCompletedByPeer();
                 return;
             default:
@@ -499,11 +509,11 @@ class FileTransfer {
     }
 
     destroy(): void {
+        this.clearPending();
+        this.cancelIncoming();
         this.filesQueue = [];
         this.busy = false;
         this.chunker = null;
-        this.digester?.abort(new Error('transfer destroyed'));
-        this.digester = null;
         this.lastProgress = 0;
     }
 
@@ -524,19 +534,40 @@ class FileTransfer {
 
     private async sendFile(file: File) {
         this.sendJSON({
-            type: 'header',
+            type: 'file-offer',
+            id: ++this.outgoingId,
             name: file.name,
             mime: file.type,
             size: file.size,
         });
 
+        // A legacy receiver may never respond. Let subsequent files proceed.
+        const timer = setTimeout(() => {
+            this.clearPending();
+            try {
+                this.sendJSON({ type: 'cancel', id: this.outgoingId });
+            } catch (error) {
+                console.error('[WebRTC] failed to cancel expired offer', { peerId: this.peerId, error });
+            }
+            void this.dequeueFile();
+        }, 60_000);
+        this.pending = { file, timer };
+    }
+
+    private clearPending() {
+        clearTimeout(this.pending?.timer);
+        this.pending = undefined;
+    }
+
+    private async startSending(file: File) {
+        this.clearPending();
         this.chunker = new FileChunker(
             file,
             (chunk) => this.sendRaw(chunk),
             (offset) => this.onPartitionEnd(offset),
         );
 
-        await this.chunker.nextPartition();
+        await this.sendNextPartition();
     }
 
     private onPartitionEnd(offset: number){
@@ -560,8 +591,17 @@ class FileTransfer {
 
     private failSend(error: unknown): void {
         console.error('[WebRTC] file send failed', { peerId: this.peerId, error });
+        const hadActiveTransfer = this.chunker !== null;
+        this.clearPending();
         this.chunker = null;
         this.busy = false;
+        if (hadActiveTransfer) {
+            try {
+                this.sendJSON({ type: 'cancel', id: this.outgoingId });
+            } catch {
+                // Channel may already be closed; ignore best-effort cancel failure.
+            }
+        }
         void this.dequeueFile();
     }
 
@@ -573,23 +613,55 @@ class FileTransfer {
         this.onProgress?.(progress);
     }
 
-    private onFileHeader(header: Extract<TransferMessage, { type: 'header' }>){
-        this.lastProgress = 0;
-        this.digester?.abort(new Error('new file header arrived before previous file completed'));
-        this.digester = new FileDigester({
-            name: header.name,
-            mime: header.mime,
-            size: header.size,
-        });
+    private cancelIncoming() {
+        this.incoming?.controller.abort();
+        this.incoming = undefined;
+        this.digester?.abort();
+        this.digester = null;
+    }
 
-        this.digester.done
-            .then((file) => {
-                this.onFileReceived?.(file);
-                this.sendJSON({ type: 'transfer-complete' });
-            })
-            .catch((error) => {
-            console.error('[WebRTC] file digester failed', { peerId: this.peerId, error });
-            });
+    private async receiveOffer(offer: Extract<TransferMessage, { type: 'file-offer' }>) {
+        const { id, name, size, mime } = offer;
+        if (!Number.isSafeInteger(id) || !Number.isSafeInteger(size) || size < 0 ||
+            typeof name !== 'string' || !name.trim() || (mime !== undefined && typeof mime !== 'string')) {
+            return;
+        }
+        this.cancelIncoming();
+        const controller = new AbortController();
+        this.incoming = { id, controller };
+        const meta = { name, size, mime };
+        const accepted = await this.requestConsent(meta, controller.signal);
+        if (controller.signal.aborted) return;
+        if (!accepted) {
+            this.incoming = undefined;
+            try {
+                this.sendJSON({ type: 'decline', id });
+            } catch (error) {
+                console.error('[WebRTC] failed to send decline', { peerId: this.peerId, error });
+            }
+            return;
+        }
+
+        this.lastProgress = 0;
+        try {
+            const digester = new FileDigester(meta);
+            digester.done.catch(() => {});
+            this.digester = digester;
+            this.sendJSON({ type: 'accept', id });
+            const file = await digester.done;
+            if (controller.signal.aborted) return;
+            this.onFileReceived?.(file);
+            // This acknowledges browser receipt only. Saving is a separate user action.
+            this.sendJSON({ type: 'file-received', id });
+        } catch (error) {
+            if (!controller.signal.aborted) console.error('[WebRTC] receive failed', error);
+        } finally {
+            if (this.incoming?.controller === controller) {
+                this.digester?.abort();
+                this.digester = null;
+                this.incoming = undefined;
+            }
+        }
     }
 
     private async onChunkReceived(chunk: ArrayBuffer | Blob){
