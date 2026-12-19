@@ -220,7 +220,10 @@ export class WebRTCController {
   }
 
   private constructPeer(peerId: string, sessionId: string): Peer {
-    const sender = () => this.peers.find(peer => peer.id === peerId)?.alias || peerId;
+    const sender = () => {
+      const peer = this.peers.find(entry => entry.id === peerId);
+      return peer?.alias || peer?.deviceModel || peer?.deviceType || peerId;
+    };
     const peer = new Peer({
       requestConsent: (file, signal) => requestConsent(sender(), file, signal),
       onFileReceived: file => offerDownload(sender(), file),

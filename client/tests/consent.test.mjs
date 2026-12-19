@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'vite';
 
 const vite = await createServer({
-  configFile: false, server: { middlewareMode: true, hmr: false, watch: null },
+  configFile: false, server: { middlewareMode: true, ws: false, watch: null },
   optimizeDeps: { noDiscovery: true },
 });
 after(() => vite.close());
@@ -76,4 +76,72 @@ test('unanswered offers expire and a stale acceptance cannot start the next file
   sender.dc.onmessage({ data: JSON.stringify({ type: 'accept', id: 1 }) });
   await tick();
   assert.deepEqual(frames, ['file-offer', 'cancel', 'file-offer']);
+});
+
+test('accept send failure cleans up incoming state without unhandled rejections', async t => {
+  let unhandled = 0;
+  const onUnhandled = () => { unhandled += 1; };
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => {
+    process.off('unhandledRejection', onUnhandled);
+    getItems().forEach(remove);
+  });
+
+  const peer = new Peer({
+    signaling: {}, peerId: 'a', sessionId: 'session',
+    requestConsent: (file, signal) => requestConsent('a', file, signal),
+    onFileReceived: file => offerDownload('a', file),
+  });
+  peer.setupDataChannel({
+    readyState: 'open',
+    close() {},
+    send() { throw new Error('accept send failed'); },
+  });
+
+  peer.dc.onmessage({ data: JSON.stringify({ type: 'file-offer', id: 1, name: 'x.txt', size: 100 }) });
+  await tick();
+  assert.equal(getItems().length, 1);
+  getItems()[0].decide(true);
+  await tick();
+  peer.destroy();
+  await tick();
+
+  assert.equal(unhandled, 0);
+  assert.equal(getItems().length, 0);
+});
+
+test('timeout cancel send failure does not leave the outgoing queue stuck', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sent = [];
+  const peer = new Peer({
+    signaling: {}, peerId: 'remote', sessionId: 'session',
+    requestConsent: async () => false,
+    onFileReceived: () => {},
+  });
+  peer.pc = { connectionState: 'connected', close() {} };
+  const channel = { readyState: 'open', close() {}, send: data => sent.push(data) };
+  peer.setupDataChannel(channel);
+  t.after(() => peer.destroy());
+
+  peer.sendFiles([new File(['A'], 'a')]);
+  await tick();
+  assert.equal(sent.length, 1);
+
+  channel.send = () => { throw new Error('cancel send failed'); };
+  t.mock.timers.tick(60_000);
+  await tick();
+
+  channel.send = data => sent.push(data);
+  peer.sendFiles([new File(['B'], 'b')]);
+  await tick();
+  assert.equal(JSON.parse(sent.at(-1)).name, 'b');
+});
+
+test('requestConsent with an already-aborted signal resolves false without adding an item', async t => {
+  t.after(() => getItems().forEach(remove));
+  const controller = new AbortController();
+  controller.abort();
+  const accepted = await requestConsent('peer', { name: 'aborted.txt', size: 1 }, controller.signal);
+  assert.equal(accepted, false);
+  assert.equal(getItems().length, 0);
 });

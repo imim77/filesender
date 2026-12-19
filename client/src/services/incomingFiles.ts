@@ -26,6 +26,7 @@ export function remove(item: Item) {
 }
 
 export function requestConsent(sender: string, file: FileMeta, signal: AbortSignal) {
+  if (signal.aborted) return Promise.resolve(false);
   return new Promise<boolean>(resolve => {
     const cancel = () => decide(false);
     function decide(accepted: boolean) {

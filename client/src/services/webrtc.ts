@@ -172,7 +172,6 @@ export class Peer {
     setupDataChannel(dc: RTCDataChannel): void {
         this.dc = dc;
         dc.binaryType = 'arraybuffer';
-        dc.addEventListener?.('close', () => this.fileTransfer.destroy(), { once: true });
 
         const handleOpen = () => {
             this.updateReadiness();
@@ -545,7 +544,11 @@ class FileTransfer {
         // A legacy receiver may never respond. Let subsequent files proceed.
         const timer = setTimeout(() => {
             this.clearPending();
-            this.sendJSON({ type: 'cancel', id: this.outgoingId });
+            try {
+                this.sendJSON({ type: 'cancel', id: this.outgoingId });
+            } catch (error) {
+                console.error('[WebRTC] failed to cancel expired offer', { peerId: this.peerId, error });
+            }
             void this.dequeueFile();
         }, 60_000);
         this.pending = { file, timer };
@@ -588,8 +591,17 @@ class FileTransfer {
 
     private failSend(error: unknown): void {
         console.error('[WebRTC] file send failed', { peerId: this.peerId, error });
+        const hadActiveTransfer = this.chunker !== null;
+        this.clearPending();
         this.chunker = null;
         this.busy = false;
+        if (hadActiveTransfer) {
+            try {
+                this.sendJSON({ type: 'cancel', id: this.outgoingId });
+            } catch {
+                // Channel may already be closed; ignore best-effort cancel failure.
+            }
+        }
         void this.dequeueFile();
     }
 
@@ -622,15 +634,21 @@ class FileTransfer {
         if (controller.signal.aborted) return;
         if (!accepted) {
             this.incoming = undefined;
-            this.sendJSON({ type: 'decline', id });
+            try {
+                this.sendJSON({ type: 'decline', id });
+            } catch (error) {
+                console.error('[WebRTC] failed to send decline', { peerId: this.peerId, error });
+            }
             return;
         }
 
         this.lastProgress = 0;
-        this.digester = new FileDigester(meta);
-        this.sendJSON({ type: 'accept', id });
         try {
-            const file = await this.digester.done;
+            const digester = new FileDigester(meta);
+            digester.done.catch(() => {});
+            this.digester = digester;
+            this.sendJSON({ type: 'accept', id });
+            const file = await digester.done;
             if (controller.signal.aborted) return;
             this.onFileReceived?.(file);
             // This acknowledges browser receipt only. Saving is a separate user action.
@@ -639,6 +657,7 @@ class FileTransfer {
             if (!controller.signal.aborted) console.error('[WebRTC] receive failed', error);
         } finally {
             if (this.incoming?.controller === controller) {
+                this.digester?.abort();
                 this.digester = null;
                 this.incoming = undefined;
             }

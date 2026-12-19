@@ -6,7 +6,8 @@ import { Button } from './ui/button';
 function Download({ file }: { file: ReceivedFile }) {
   const [url, setUrl] = useState('');
   useEffect(() => {
-    const href = URL.createObjectURL(file.blob);
+    const safeBlob = new Blob([file.blob], { type: 'application/octet-stream' });
+    const href = URL.createObjectURL(safeBlob);
     setUrl(href);
     return () => URL.revokeObjectURL(href);
   }, [file]);
