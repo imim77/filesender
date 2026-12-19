@@ -142,6 +142,7 @@ export class Peer {
             if (state === 'disconnected' || state === 'failed' || state === 'closed') {
                 if (state === 'failed' || state === 'closed') {
                     this.waitingForOpen = [];
+                    this.fileTransfer.destroy();
                 }
                 console.warn('[WebRTC] peer not connected', {
                     state,
@@ -458,7 +459,7 @@ class FileTransfer {
 
     async handleIncomingMessage(message: string | ArrayBuffer | Blob): Promise<void> {
         if (typeof message !== 'string') {
-            await this.onChunkReceived(message);
+            this.onChunkReceived(message);
             return;
         }
 
@@ -575,7 +576,11 @@ class FileTransfer {
     }
 
     private onReceivedPartitionEnd(offset: number){
-        this.sendJSON({ type: 'partition-received', offset });
+        try {
+            this.sendJSON({ type: 'partition-received', offset });
+        } catch (error) {
+            console.error('[WebRTC] failed to send partition acknowledgement', { peerId: this.peerId, error });
+        }
     }
 
     private async sendNextPartition() {
@@ -606,7 +611,11 @@ class FileTransfer {
     }
 
     private sendProgress(progress: number){
-        this.sendJSON({ type: 'progress', progress });
+        try {
+            this.sendJSON({ type: 'progress', progress });
+        } catch (error) {
+            console.error('[WebRTC] failed to send transfer progress', { peerId: this.peerId, error });
+        }
     }
 
     private onDownloadProgress(progress: number){
@@ -664,17 +673,18 @@ class FileTransfer {
         }
     }
 
-    private async onChunkReceived(chunk: ArrayBuffer | Blob){
-        if (!this.digester) {
+    private onChunkReceived(chunk: ArrayBuffer | Blob): void {
+        const digester = this.digester;
+        if (!digester) {
             console.warn('[WebRTC] received chunk without file header', { peerId: this.peerId });
             return;
         }
 
-        const asBuffer = chunk instanceof Blob ? await chunk.arrayBuffer() : chunk;
-        if (!asBuffer.byteLength) return;
+        const chunkSize = chunk instanceof Blob ? chunk.size : chunk.byteLength;
+        if (!chunkSize) return;
 
-        this.digester.unchunk(asBuffer);
-        const progress = this.digester.progress;
+        digester.unchunk(chunk);
+        const progress = digester.progress;
         this.onDownloadProgress(progress);
 
         if (progress - this.lastProgress < 0.01 && progress < 1) {

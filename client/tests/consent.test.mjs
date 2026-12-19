@@ -146,19 +146,253 @@ test('requestConsent with an already-aborted signal resolves false without addin
   assert.equal(getItems().length, 0);
 });
 
-test('completion and abort release chunk references immediately', async () => {
+test('completion and abort release chunk references immediately across Blob, ArrayBuffer, oversized, and late chunks', async () => {
   const { FileDigester } = await vite.ssrLoadModule('/src/services/files.ts');
-  const complete = new FileDigester({ name: 'ok', size: 2 });
-  complete.unchunk(new Blob(['a']));
-  complete.unchunk(new Blob(['b']));
-  assert.equal(complete.buffer.length, 0);
-  assert.equal(await (await complete.done).blob.text(), 'ab');
+  const encoder = new TextEncoder();
 
-  const partial = new FileDigester({ name: 'partial', size: 2 });
-  partial.unchunk(new Blob(['a']));
+  const completeBlob = new FileDigester({ name: 'ok-blob', size: 2 });
+  completeBlob.unchunk(new Blob(['a']));
+  completeBlob.unchunk(new Blob(['b']));
+  assert.equal(completeBlob.buffer.length, 0);
+  completeBlob.unchunk(new Blob(['late']));
+  assert.equal(completeBlob.buffer.length, 0);
+  assert.equal(await (await completeBlob.done).blob.text(), 'ab');
+
+  const completeBuf = new FileDigester({ name: 'ok-buf', size: 4 });
+  completeBuf.unchunk(encoder.encode('hi').buffer);
+  completeBuf.unchunk(encoder.encode('ya').buffer);
+  assert.equal(completeBuf.buffer.length, 0);
+  completeBuf.unchunk(encoder.encode('!').buffer);
+  assert.equal(completeBuf.buffer.length, 0);
+  assert.equal(await (await completeBuf.done).blob.text(), 'hiya');
+
+  const partial = new FileDigester({ name: 'partial', size: 4 });
+  partial.unchunk(encoder.encode('ab').buffer);
+  assert.equal(partial.buffer.length, 1);
   partial.abort();
   await assert.rejects(partial.done, /aborted/);
   assert.equal(partial.buffer.length, 0);
+  partial.unchunk(new Blob(['cd']));
+  assert.equal(partial.buffer.length, 0);
+
+  const oversized = new FileDigester({ name: 'oversized', size: 3 });
+  oversized.unchunk(encoder.encode('ab').buffer);
+  assert.equal(oversized.buffer.length, 1);
+  oversized.unchunk(encoder.encode('cd').buffer);
+  await assert.rejects(oversized.done, /larger than expected/);
+  assert.equal(oversized.buffer.length, 0);
+  oversized.unchunk(encoder.encode('e').buffer);
+  assert.equal(oversized.buffer.length, 0);
+});
+
+test('mid-transfer cancel, dc.onclose, and destroy release digester buffers and clear active digester', async t => {
+  const encoder = new TextEncoder();
+  const makeReceiver = () => {
+    const receiver = new Peer({
+      signaling: {}, peerId: 'a', sessionId: 'session',
+      requestConsent: (file, signal) => requestConsent('a', file, signal),
+      onFileReceived: file => offerDownload('a', file),
+    });
+    const channel = { readyState: 'open', close() {}, send() {} };
+    receiver.setupDataChannel(channel);
+    t.after(() => {
+      receiver.destroy();
+      getItems().forEach(remove);
+    });
+    return { receiver, channel };
+  };
+
+  // 1) Mid-transfer cancel
+  {
+    const { receiver, channel } = makeReceiver();
+    channel.onmessage({ data: JSON.stringify({ type: 'file-offer', id: 1, name: 'cancel.bin', size: 10 }) });
+    await tick();
+    getItems()[0].decide(true);
+    await tick();
+    const digester = receiver.fileTransfer.digester;
+    assert.ok(digester);
+    channel.onmessage({ data: encoder.encode('part').buffer });
+    assert.equal(digester.buffer.length, 1);
+    channel.onmessage({ data: JSON.stringify({ type: 'cancel', id: 1 }) });
+    await tick();
+    assert.equal(digester.buffer.length, 0);
+    assert.equal(receiver.fileTransfer.digester, null);
+    assert.equal(getItems().length, 0);
+  }
+
+  // 2) Mid-transfer dc.onclose
+  {
+    const { receiver, channel } = makeReceiver();
+    channel.onmessage({ data: JSON.stringify({ type: 'file-offer', id: 2, name: 'close.bin', size: 10 }) });
+    await tick();
+    getItems()[0].decide(true);
+    await tick();
+    const digester = receiver.fileTransfer.digester;
+    assert.ok(digester);
+    channel.onmessage({ data: new Blob(['part']) });
+    assert.equal(digester.buffer.length, 1);
+    channel.readyState = 'closed';
+    channel.onclose();
+    await tick();
+    assert.equal(digester.buffer.length, 0);
+    assert.equal(receiver.fileTransfer.digester, null);
+    assert.equal(getItems().length, 0);
+  }
+
+  // 3) Mid-transfer peer.destroy()
+  {
+    const { receiver, channel } = makeReceiver();
+    channel.onmessage({ data: JSON.stringify({ type: 'file-offer', id: 3, name: 'destroy.bin', size: 10 }) });
+    await tick();
+    getItems()[0].decide(true);
+    await tick();
+    const digester = receiver.fileTransfer.digester;
+    assert.ok(digester);
+    channel.onmessage({ data: encoder.encode('part').buffer });
+    assert.equal(digester.buffer.length, 1);
+    receiver.destroy();
+    await tick();
+    assert.equal(digester.buffer.length, 0);
+    assert.equal(receiver.fileTransfer.digester, null);
+    assert.equal(getItems().length, 0);
+  }
+});
+
+test('synchronous Blob chunk handling avoids cancel/destroy races and cross-transfer corruption', async t => {
+  let unhandled = 0;
+  const onUnhandled = () => { unhandled += 1; };
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => {
+    process.off('unhandledRejection', onUnhandled);
+    getItems().forEach(remove);
+  });
+
+  const receiver = new Peer({
+    signaling: {}, peerId: 'a', sessionId: 'session',
+    requestConsent: (file, signal) => requestConsent('a', file, signal),
+    onFileReceived: file => offerDownload('a', file),
+  });
+  const channel = { readyState: 'open', close() {}, send() {} };
+  receiver.setupDataChannel(channel);
+  t.after(() => receiver.destroy());
+
+  // Blob chunk immediately followed by cancel
+  channel.onmessage({ data: JSON.stringify({ type: 'file-offer', id: 1, name: 'old.txt', size: 10 }) });
+  await tick();
+  getItems()[0].decide(true);
+  await tick();
+  const firstDigester = receiver.fileTransfer.digester;
+  assert.ok(firstDigester);
+  channel.onmessage({ data: new Blob(['STALE']) });
+  channel.onmessage({ data: JSON.stringify({ type: 'cancel', id: 1 }) });
+  await tick();
+  assert.equal(firstDigester.buffer.length, 0);
+  assert.equal(receiver.fileTransfer.digester, null);
+
+  // Blob chunk immediately followed by superseded file-offer
+  channel.onmessage({ data: JSON.stringify({ type: 'file-offer', id: 2, name: 'superseded.txt', size: 10 }) });
+  await tick();
+  getItems()[0].decide(true);
+  await tick();
+  const secondDigester = receiver.fileTransfer.digester;
+  assert.ok(secondDigester);
+  channel.onmessage({ data: new Blob(['STALE']) });
+  channel.onmessage({ data: JSON.stringify({ type: 'file-offer', id: 3, name: 'new.txt', size: 4 }) });
+  await tick();
+  assert.equal(secondDigester.buffer.length, 0);
+  assert.equal(getItems().length, 1);
+  assert.equal(getItems()[0].file.name, 'new.txt');
+  getItems()[0].decide(true);
+  await tick();
+  const thirdDigester = receiver.fileTransfer.digester;
+  assert.ok(thirdDigester);
+  channel.onmessage({ data: new Blob(['GOOD']) });
+  await tick();
+  assert.equal(thirdDigester.buffer.length, 0);
+  assert.equal(receiver.fileTransfer.digester, null);
+  assert.equal(await getItems()[0].received.blob.text(), 'GOOD');
+  assert.equal(unhandled, 0);
+});
+
+test('terminal RTCPeerConnection failed and closed states destroy FileTransfer without dc.onclose', async t => {
+  const OriginalRTCPeerConnection = globalThis.RTCPeerConnection;
+  class MockRTCPeerConnection {
+    connectionState = 'connected';
+    iceConnectionState = 'connected';
+    close() {}
+  }
+  globalThis.RTCPeerConnection = MockRTCPeerConnection;
+  t.after(() => {
+    globalThis.RTCPeerConnection = OriginalRTCPeerConnection;
+    getItems().forEach(remove);
+  });
+
+  for (const terminalState of ['failed', 'closed']) {
+    const peer = new Peer({
+      signaling: { send() {} }, peerId: 'a', sessionId: 'session',
+      requestConsent: (file, signal) => requestConsent('a', file, signal),
+      onFileReceived: file => offerDownload('a', file),
+    });
+    peer.createPeerConnection();
+    const channel = { readyState: 'open', close() {}, send() {} };
+    peer.setupDataChannel(channel);
+    t.after(() => peer.destroy());
+
+    channel.onmessage({ data: JSON.stringify({ type: 'file-offer', id: 1, name: `${terminalState}.bin`, size: 10 }) });
+    await tick();
+    getItems()[0].decide(true);
+    await tick();
+    const digester = peer.fileTransfer.digester;
+    assert.ok(digester);
+    channel.onmessage({ data: new Blob(['chunk']) });
+    assert.equal(digester.buffer.length, 1);
+
+    peer.pc.connectionState = terminalState;
+    peer.pc.onconnectionstatechange();
+    await tick();
+
+    assert.equal(digester.buffer.length, 0);
+    assert.equal(peer.fileTransfer.digester, null);
+    assert.equal(getItems().length, 0);
+  }
+});
+
+test('sendProgress and partition-received errors on closed channel do not cause unhandled rejections', async t => {
+  let unhandled = 0;
+  const onUnhandled = () => { unhandled += 1; };
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => {
+    process.off('unhandledRejection', onUnhandled);
+    getItems().forEach(remove);
+  });
+
+  const receiver = new Peer({
+    signaling: {}, peerId: 'a', sessionId: 'session',
+    requestConsent: (file, signal) => requestConsent('a', file, signal),
+    onFileReceived: file => offerDownload('a', file),
+  });
+  let failSends = false;
+  const channel = {
+    readyState: 'open',
+    close() {},
+    send() {
+      if (failSends) throw new Error('data channel closed');
+    },
+  };
+  receiver.setupDataChannel(channel);
+  t.after(() => receiver.destroy());
+
+  channel.onmessage({ data: JSON.stringify({ type: 'file-offer', id: 1, name: 'x.txt', size: 10 }) });
+  await tick();
+  getItems()[0].decide(true);
+  await tick();
+
+  failSends = true;
+  channel.onmessage({ data: new Blob(['12345']) });
+  channel.onmessage({ data: JSON.stringify({ type: 'partition', offset: 5 }) });
+  await tick();
+
+  assert.equal(unhandled, 0);
 });
 
 test('dismiss releases the last download while the peer stays open', async t => {
