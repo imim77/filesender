@@ -184,6 +184,7 @@ export class FileDigester {
         if (this.settled) return;
 
         this.settled = true;
+        this.buffer.length = 0;
         this.rejectDone(reason ?? new Error("File digest aborted"));
     }
 
@@ -192,6 +193,7 @@ export class FileDigester {
 
         this.settled = true;
         const blob = new Blob(this.buffer, { type: this.mime });
+        this.buffer.length = 0;
         const file: ReceivedFile = {
             name: this.meta.name,
             mime: this.mime,
