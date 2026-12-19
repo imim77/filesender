@@ -9,7 +9,7 @@ import {
 import { Peer } from './webrtc';
 
 type PeerStatus = 'connected' | 'not connected';
-type ConnectionStatus = 'disconnected' | 'connecting' | 'connected';
+export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected';
 
 export type WebRTCControllerSnapshot = {
   connectionStatus: ConnectionStatus;

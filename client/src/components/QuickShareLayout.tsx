@@ -1,3 +1,4 @@
+import type { ConnectionStatus } from '../services/webrtccontroller';
 import type { ClientInfo } from '../services/signaling';
 import { useSidebarResize } from '../hooks/useSidebarResize';
 import DeviceList from './DeviceList';
@@ -6,7 +7,7 @@ import Sidebar from './Sidebar';
 type QuickShareLayoutProps = {
   alias: string;
   browserPeer: string;
-  connectionStatus: string;
+  connectionStatus: ConnectionStatus;
   peers: ClientInfo[];
   peerConnectionState: Record<string, string>;
   onSendFiles: (peerId: string, files: FileList) => void;
@@ -27,16 +28,16 @@ export default function QuickShareLayout({
     <main className="flex h-full min-h-0 flex-col">
       {/* Mobile layout */}
       <div className="flex min-h-0 flex-1 flex-col md:hidden">
-        <section className="min-h-[18rem] overflow-y-auto rounded-tl-xl border-b bg-muted/20">
+        <section className="max-h-[45%] shrink-0 overflow-y-auto rounded-tl-xl border-b bg-muted/20">
           <Sidebar
             alias={alias}
             browserPeer={browserPeer}
             connectionStatus={connectionStatus}
-            peerCount={peers.length}
           />
         </section>
         <section className="min-h-0 flex-1 overflow-y-auto rounded-bl-xl">
           <DeviceList
+            connectionStatus={connectionStatus}
             peers={peers}
             peerConnectionState={peerConnectionState}
             onSendFiles={onSendFiles}
@@ -57,7 +58,6 @@ export default function QuickShareLayout({
               alias={alias}
               browserPeer={browserPeer}
               connectionStatus={connectionStatus}
-              peerCount={peers.length}
             />
           </div>
           {/* Gray overlay that fades in as panel narrows */}
@@ -82,6 +82,7 @@ export default function QuickShareLayout({
         {/* Main content */}
         <div className="h-full min-w-0 flex-1 overflow-y-auto">
           <DeviceList
+            connectionStatus={connectionStatus}
             peers={peers}
             peerConnectionState={peerConnectionState}
             onSendFiles={onSendFiles}
