@@ -39,7 +39,7 @@ export default function DeviceCard({ peer, connectionStatus, onSendFiles }: Devi
         <Badge variant={isConnected ? 'default' : 'secondary'}>
           {connectionStatus}
         </Badge>
-        <Button type="button" variant="outline" onClick={() => inputRef.current?.click()}>
+        <Button type="button" disabled={!isConnected} variant="outline" onClick={() => inputRef.current?.click()}>
           <Send data-icon="inline-start" />
           Send
         </Button>
