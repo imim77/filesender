@@ -1,3 +1,4 @@
+import { offerDownload, requestConsent } from './incomingFiles';
 import {
   type AnswerMessage,
   type ClientInfo,
@@ -219,7 +220,10 @@ export class WebRTCController {
   }
 
   private constructPeer(peerId: string, sessionId: string): Peer {
+    const sender = () => this.peers.find(peer => peer.id === peerId)?.alias || peerId;
     const peer = new Peer({
+      requestConsent: (file, signal) => requestConsent(sender(), file, signal),
+      onFileReceived: file => offerDownload(sender(), file),
       signaling: this.signaling,
       peerId,
       sessionId,
