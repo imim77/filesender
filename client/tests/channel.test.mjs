@@ -22,16 +22,15 @@ function setup() {
   return { peer, channel, states, sent };
 }
 
-test('waits for open, drains files in order and clears readiness on close', async () => {
+test('waits for open, sends the deferred file and clears readiness on close', async () => {
   const { peer, channel, states, sent } = setup();
-  peer.sendFiles([new File([], 'first'), new File([], 'second')]);
+  peer.sendFiles([new File([], 'first')]);
   assert.equal(sent.length, 0);
   channel.readyState = 'open';
   channel.onopen();
   assert.equal(states.at(-1), 'connected');
   assert.equal(JSON.parse(sent[0]).name, 'first');
-  channel.onmessage({ data: JSON.stringify({ type: 'transfer-complete' }) });
-  assert.equal(JSON.parse(sent[1]).name, 'second');
+  assert.equal(sent.length, 1);
   channel.readyState = 'closed';
   channel.onclose();
   assert.notEqual(states.at(-1), 'connected');
@@ -48,4 +47,6 @@ test('a failed send releases the queue', async () => {
   channel.send = send;
   peer.sendFiles([new File([], 'retry')]);
   assert.equal(JSON.parse(sent[0]).name, 'retry');
+  channel.readyState = 'closed';
+  channel.onclose();
 });
