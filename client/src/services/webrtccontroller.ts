@@ -26,6 +26,7 @@ export class WebRTCController {
   private myName = '';
   private peers: ClientInfo[] = [];
   private peerConnections = new Map<string, Peer>();
+  private detachedPeers = new Set<Peer>();
   private peerConnectionState: Record<string, PeerStatus> = {};
   private signaling: SignalingConnection;
   private snapshot: WebRTCControllerSnapshot = this.createSnapshot();
@@ -46,7 +47,8 @@ export class WebRTCController {
       },
       onClose: () => {
         this.connectionStatus = 'disconnected';
-        this.cleanupPeerConnections();
+        this.peerConnections.forEach(peer => this.detachPeer(peer));
+        this.peerConnections.clear();
         this.peers = [];
         this.peerConnectionState = {};
         this.notify();
@@ -140,7 +142,7 @@ export class WebRTCController {
       case 'LEFT': {
         const peer = this.peerConnections.get(msg.peerId);
         if (peer) {
-          peer.destroy();
+          this.detachPeer(peer);
           this.peerConnections.delete(msg.peerId);
         }
         this.removePeerConnectionState(msg.peerId);
@@ -208,7 +210,16 @@ export class WebRTCController {
     void peer.HandleCandidate(msg.candidate);
   }
 
+  // A new signaling session gets a new client ID. Keep old data channels
+  // separate so a fresh HELLO cannot replace a transfer still in progress.
+  private detachPeer(peer: Peer): void {
+    this.detachedPeers.add(peer);
+    peer.detachSignaling(() => this.detachedPeers.delete(peer));
+  }
+
   private cleanupPeerConnections(): void {
+    this.detachedPeers.forEach(peer => peer.destroy());
+    this.detachedPeers.clear();
     this.peerConnections.forEach((peer) => peer.destroy());
     this.peerConnections.clear();
   }
@@ -220,10 +231,13 @@ export class WebRTCController {
   }
 
   private constructPeer(peerId: string, sessionId: string): Peer {
+    let lastName = peerId;
     const sender = () => {
       const peer = this.peers.find(entry => entry.id === peerId);
-      return peer?.alias || peer?.deviceModel || peer?.deviceType || peerId;
+      lastName = peer?.alias || peer?.deviceModel || peer?.deviceType || lastName;
+      return lastName;
     };
+    sender();
     const peer = new Peer({
       requestConsent: (file, signal) => requestConsent(sender(), file, signal),
       onFileReceived: file => offerDownload(sender(), file),

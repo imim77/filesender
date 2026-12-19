@@ -21,6 +21,8 @@ export class Peer {
     iceServers: IceServerInfo[] = [];
     onConnectionStateChange?: (state: RTCPeerConnectionState) => void;
 
+    private onDetachedClose?: () => void;
+    private idleTimer?: ReturnType<typeof setTimeout>;
     private waitingForOpen: File[] = [];
     private pendingCandidates: RTCIceCandidateInit[] = [];
     private lastConnectionState: RTCPeerConnectionState | null = null;
@@ -183,10 +185,15 @@ export class Peer {
         dc.onopen = handleOpen;
 
         dc.onmessage = (event) => {
+            this.refreshIdleTimer();
             void this.fileTransfer.handleIncomingMessage(event.data as string | ArrayBuffer | Blob);
         };
 
         dc.onclose = () => {
+            if (this.onDetachedClose) {
+                this.destroy();
+                return;
+            }
             this.waitingForOpen = [];
             this.fileTransfer.destroy();
             this.updateReadiness();
@@ -280,7 +287,33 @@ export class Peer {
         }
     }
 
+    detachSignaling(onClose: () => void): void {
+        this.onDetachedClose = onClose;
+        this.onConnectionStateChange = state => {
+            if (state === 'closed' || state === 'failed') this.destroy();
+        };
+        if (this.dc?.readyState !== 'open') {
+            this.destroy();
+            return;
+        }
+        if (this.pc) this.pc.onicecandidate = null;
+        this.refreshIdleTimer();
+    }
+
+    private refreshIdleTimer(): void {
+        if (!this.onDetachedClose) return;
+        // Allow time for the 60-second consent prompt and the next queued file.
+        clearTimeout(this.idleTimer);
+        this.idleTimer = setTimeout(() => this.destroy(), 120_000);
+    }
+
     destroy(): void {
+        clearTimeout(this.idleTimer);
+        if (this.onDetachedClose) {
+            this.onConnectionStateChange = undefined;
+            this.onDetachedClose();
+            this.onDetachedClose = undefined;
+        }
         this.waitingForOpen = [];
         this.fileTransfer.destroy();
 
@@ -329,6 +362,7 @@ export class Peer {
     }
 
     private sendData(payload: string | ArrayBuffer): void {
+        this.refreshIdleTimer();
         if (!this.dc || this.dc.readyState !== 'open') {
             throw new Error('data channel is not open');
         }
