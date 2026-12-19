@@ -10,6 +10,9 @@ type TransferMessage =
 
 type RequestConsent = (file: FileMeta, signal: AbortSignal) => Promise<boolean>;
 
+const DETACHED_IDLE_TIMEOUT_MS = 10_000;
+const DETACHED_ACTIVE_TIMEOUT_MS = 120_000;
+
 export class Peer {
     pc: RTCPeerConnection | null = null;
     dc: RTCDataChannel | null = null;
@@ -21,6 +24,9 @@ export class Peer {
     iceServers: IceServerInfo[] = [];
     onConnectionStateChange?: (state: RTCPeerConnectionState) => void;
 
+    private onDetachedClose?: () => void;
+    private idleTimer: ReturnType<typeof setTimeout> | null = null;
+    private lastBufferedAmount: number | null = null;
     private waitingForOpen: File[] = [];
     private pendingCandidates: RTCIceCandidateInit[] = [];
     private lastConnectionState: RTCPeerConnectionState | null = null;
@@ -56,6 +62,9 @@ export class Peer {
             },
             onTransferCompleted: () => {
                 console.log('[WebRTC] file received by peer', { peerId: this.peerId, sessionId: this.sessionId });
+            },
+            onStateChange: () => {
+                this.refreshIdleTimer();
             },
         });
     }
@@ -184,10 +193,15 @@ export class Peer {
         dc.onopen = handleOpen;
 
         dc.onmessage = (event) => {
+            this.refreshIdleTimer();
             void this.fileTransfer.handleIncomingMessage(event.data as string | ArrayBuffer | Blob);
         };
 
         dc.onclose = () => {
+            if (this.onDetachedClose) {
+                this.destroy();
+                return;
+            }
             this.waitingForOpen = [];
             this.fileTransfer.destroy();
             this.updateReadiness();
@@ -294,7 +308,71 @@ export class Peer {
         }
     }
 
+    detachSignaling(onClose: () => void): void {
+        this.onDetachedClose = onClose;
+        this.onConnectionStateChange = state => {
+            if (state === 'closed' || state === 'failed') this.destroy();
+        };
+        if (
+            this.dc?.readyState !== 'open' ||
+            this.pc?.connectionState === 'failed' ||
+            this.pc?.connectionState === 'closed'
+        ) {
+            this.destroy();
+            return;
+        }
+        if (this.pc) {
+            this.pc.onicecandidate = null;
+            this.pc.ondatachannel = null;
+        }
+        this.refreshIdleTimer();
+    }
+
+    private refreshIdleTimer(): void {
+        if (!this.onDetachedClose || this.dc?.readyState !== 'open') return;
+        const bufferedAmount = this.dc.bufferedAmount ?? 0;
+        // Use a shorter grace window when idle, keeping 120s for active transfers
+        // and the 60-second consent prompt.
+        const timeoutMs =
+            this.fileTransfer.isIdle() && bufferedAmount === 0
+                ? DETACHED_IDLE_TIMEOUT_MS
+                : DETACHED_ACTIVE_TIMEOUT_MS;
+        this.armIdleTimer(timeoutMs, bufferedAmount);
+    }
+
+    private armIdleTimer(timeoutMs: number, observedBufferedAmount: number): void {
+        if (this.idleTimer !== null) {
+            clearTimeout(this.idleTimer);
+        }
+        this.lastBufferedAmount = observedBufferedAmount;
+        this.idleTimer = setTimeout(() => {
+            this.idleTimer = null;
+            const bufferedAmount = this.dc?.bufferedAmount ?? 0;
+            if (
+                timeoutMs === DETACHED_ACTIVE_TIMEOUT_MS &&
+                bufferedAmount > 0 &&
+                this.lastBufferedAmount !== null &&
+                bufferedAmount < this.lastBufferedAmount
+            ) {
+                this.armIdleTimer(DETACHED_ACTIVE_TIMEOUT_MS, bufferedAmount);
+                return;
+            }
+            this.destroy();
+        }, timeoutMs);
+    }
+
     destroy(): void {
+        if (this.idleTimer !== null) {
+            clearTimeout(this.idleTimer);
+            this.idleTimer = null;
+        }
+        this.lastBufferedAmount = null;
+        const onDetachedClose = this.onDetachedClose;
+        if (onDetachedClose) {
+            this.onConnectionStateChange = undefined;
+            this.onDetachedClose = undefined;
+            onDetachedClose();
+        }
         this.waitingForOpen = [];
         this.fileTransfer.destroy();
 
@@ -352,9 +430,10 @@ export class Peer {
         }
         if (typeof payload === 'string') {
             this.dc.send(payload);
-            return;
+        } else {
+            this.dc.send(new Uint8Array(payload));
         }
-        this.dc.send(new Uint8Array(payload));
+        this.refreshIdleTimer();
     }
 
     private async flushPendingCandidates(): Promise<void> {
@@ -440,6 +519,7 @@ class FileTransfer {
     onFileReceived?: (file: ReceivedFile) => void;
     onProgress?: (progress: number) => void;
     onTransferCompleted?: () => void;
+    private onStateChange?: () => void;
 
     private requestConsent: RequestConsent;
     private incoming?: { id: number; controller: AbortController };
@@ -459,6 +539,7 @@ class FileTransfer {
         onFileReceived?: (file: ReceivedFile) => void;
         onProgress?: (progress: number) => void;
         onTransferCompleted?: () => void;
+        onStateChange?: () => void;
     }) {
         this.requestConsent = opts.requestConsent;
         this.peerId = opts.peerId;
@@ -466,6 +547,18 @@ class FileTransfer {
         this.onFileReceived = opts.onFileReceived;
         this.onProgress = opts.onProgress;
         this.onTransferCompleted = opts.onTransferCompleted;
+        this.onStateChange = opts.onStateChange;
+    }
+
+    isIdle(): boolean {
+        return (
+            !this.busy &&
+            !this.pending &&
+            !this.incoming &&
+            this.digester === null &&
+            this.chunker === null &&
+            this.filesQueue.length === 0
+        );
     }
 
     sendFiles(files: FileList | File[]): void {
@@ -500,7 +593,10 @@ class FileTransfer {
                 await this.receiveOffer(parsed);
                 return;
             case 'cancel':
-                if (this.incoming?.id === parsed.id) this.cancelIncoming();
+                if (this.incoming?.id === parsed.id) {
+                    this.cancelIncoming();
+                    this.onStateChange?.();
+                }
                 return;
             case 'accept':
                 if (parsed.id !== this.outgoingId || !this.pending) return;
@@ -543,6 +639,7 @@ class FileTransfer {
         const file = this.filesQueue.shift();
         if (!file) {
             this.busy = false;
+            this.onStateChange?.();
             return;
         }
 
@@ -659,6 +756,7 @@ class FileTransfer {
         this.cancelIncoming();
         const controller = new AbortController();
         this.incoming = { id, controller };
+        this.onStateChange?.();
         const meta = { name, size, mime };
         const accepted = await this.requestConsent(meta, controller.signal);
         if (controller.signal.aborted) return;
@@ -669,6 +767,7 @@ class FileTransfer {
             } catch (error) {
                 console.error('[WebRTC] failed to send decline', { peerId: this.peerId, error });
             }
+            this.onStateChange?.();
             return;
         }
 
@@ -690,6 +789,7 @@ class FileTransfer {
                 this.digester?.abort();
                 this.digester = null;
                 this.incoming = undefined;
+                this.onStateChange?.();
             }
         }
     }

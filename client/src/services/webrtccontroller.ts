@@ -26,6 +26,8 @@ export class WebRTCController {
   private myName = '';
   private peers: ClientInfo[] = [];
   private peerConnections = new Map<string, Peer>();
+  private detachedPeers = new Set<Peer>();
+  private peerNameSnapshots = new WeakMap<Peer, { refresh: () => void; freeze: () => void }>();
   private peerConnectionState: Record<string, PeerStatus> = {};
   private signaling: SignalingConnection;
   private snapshot: WebRTCControllerSnapshot = this.createSnapshot();
@@ -46,7 +48,8 @@ export class WebRTCController {
       },
       onClose: () => {
         this.connectionStatus = 'disconnected';
-        this.cleanupPeerConnections();
+        this.peerConnections.forEach(peer => this.detachPeer(peer));
+        this.peerConnections.clear();
         this.peers = [];
         this.peerConnectionState = {};
         this.notify();
@@ -124,7 +127,7 @@ export class WebRTCController {
         this.connectPeer(msg.peer.id);
         this.notify();
         return;
-      case 'UPDATE':
+      case 'UPDATE': {
         if (msg.peer.id === this.myId) {
           if (msg.peer.alias) {
             this.myName = msg.peer.alias;
@@ -135,12 +138,17 @@ export class WebRTCController {
         this.peers = this.peers.some((peer) => peer.id === msg.peer.id)
           ? this.peers.map((peer) => (peer.id === msg.peer.id ? msg.peer : peer))
           : [...this.peers, msg.peer];
+        const updatedPeer = this.peerConnections.get(msg.peer.id);
+        if (updatedPeer) {
+          this.peerNameSnapshots.get(updatedPeer)?.refresh();
+        }
         this.notify();
         return;
+      }
       case 'LEFT': {
         const peer = this.peerConnections.get(msg.peerId);
         if (peer) {
-          peer.destroy();
+          this.detachPeer(peer);
           this.peerConnections.delete(msg.peerId);
         }
         this.removePeerConnectionState(msg.peerId);
@@ -212,7 +220,17 @@ export class WebRTCController {
     void peer.HandleCandidate(msg.candidate);
   }
 
+  // A new signaling session gets a new client ID. Keep old data channels
+  // separate so a fresh HELLO cannot replace a transfer still in progress.
+  private detachPeer(peer: Peer): void {
+    this.peerNameSnapshots.get(peer)?.freeze();
+    this.detachedPeers.add(peer);
+    peer.detachSignaling(() => this.detachedPeers.delete(peer));
+  }
+
   private cleanupPeerConnections(): void {
+    this.detachedPeers.forEach(peer => peer.destroy());
+    this.detachedPeers.clear();
     this.peerConnections.forEach((peer) => peer.destroy());
     this.peerConnections.clear();
   }
@@ -224,10 +242,15 @@ export class WebRTCController {
   }
 
   private constructPeer(peerId: string, sessionId: string): Peer {
+    let lastName = peerId;
+    let frozen = false;
     const sender = () => {
+      if (frozen) return lastName;
       const peer = this.peers.find(entry => entry.id === peerId);
-      return peer?.alias || peer?.deviceModel || peer?.deviceType || peerId;
+      lastName = peer?.alias || peer?.deviceModel || peer?.deviceType || lastName;
+      return lastName;
     };
+    sender();
     const peer = new Peer({
       requestConsent: (file, signal) => requestConsent(sender(), file, signal),
       onFileReceived: file => offerDownload(sender(), file),
@@ -242,6 +265,15 @@ export class WebRTCController {
       },
     });
     peer.iceServers = this.signaling.getIceServers();
+    this.peerNameSnapshots.set(peer, {
+      refresh: () => {
+        sender();
+      },
+      freeze: () => {
+        sender();
+        frozen = true;
+      },
+    });
     return peer;
   }
 
