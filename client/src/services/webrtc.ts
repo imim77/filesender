@@ -56,15 +56,25 @@ export class Peer {
     sendFiles(files: FileList | File[]): void {
         if (this.dc?.readyState === 'open') {
             this.fileTransfer.sendFiles(files);
-        } else if (!this.dc || this.dc.readyState === 'connecting') {
+        } else if (
+            this.pc &&
+            this.pc.connectionState !== 'failed' &&
+            this.pc.connectionState !== 'closed' &&
+            (!this.dc || this.dc.readyState === 'connecting')
+        ) {
             this.waitingForOpen.push(...Array.from(files));
         }
     }
 
     private updateReadiness(): void {
         const state = this.pc?.connectionState ?? 'closed';
-        this.isConnected = state === 'connected' && this.dc?.readyState === 'open';
-        this.onConnectionStateChange?.(state === 'connected' && !this.isConnected ? 'connecting' : state);
+        const dcState = this.dc?.readyState;
+        this.isConnected = state === 'connected' && dcState === 'open';
+        const reportedState: RTCPeerConnectionState =
+            state === 'connected' && !this.isConnected
+                ? (dcState === 'closing' || dcState === 'closed' ? 'closed' : 'connecting')
+                : state;
+        this.onConnectionStateChange?.(reportedState);
     }
 
     createPeerConnection(): void {
@@ -123,6 +133,9 @@ export class Peer {
             }
 
             if (state === 'disconnected' || state === 'failed' || state === 'closed') {
+                if (state === 'failed' || state === 'closed') {
+                    this.waitingForOpen = [];
+                }
                 console.warn('[WebRTC] peer not connected', {
                     state,
                     sessionId: this.sessionId,
@@ -153,12 +166,14 @@ export class Peer {
         this.dc = dc;
         dc.binaryType = 'arraybuffer';
 
-        dc.onopen = () => {
+        const handleOpen = () => {
             this.updateReadiness();
             if (this.waitingForOpen.length) {
                 this.fileTransfer.sendFiles(this.waitingForOpen.splice(0));
             }
         };
+
+        dc.onopen = handleOpen;
 
         dc.onmessage = (event) => {
             void this.fileTransfer.handleIncomingMessage(event.data as string | ArrayBuffer | Blob);
@@ -174,6 +189,10 @@ export class Peer {
             console.error('Data channel error:', error);
             dc.close();
         };
+
+        if (dc.readyState === 'open') {
+            handleOpen();
+        }
     }
 
     createDataChannel(): void {
