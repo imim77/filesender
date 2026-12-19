@@ -168,7 +168,10 @@ export class WebRTCController {
 
     const existingPeer = this.peerConnections.get(peerId);
     if (existingPeer) {
-      if (existingPeer.isConnected) return;
+      const state = existingPeer.pc?.connectionState;
+      if (existingPeer.isConnected || (existingPeer.pc && state !== 'failed' && state !== 'closed')) {
+        return;
+      }
       existingPeer.destroy();
     }
 
@@ -199,7 +202,7 @@ export class WebRTCController {
 
   private handleIncomingAnswer(msg: AnswerMessage): void {
     const peer = this.peerConnections.get(msg.peer.id);
-    if (!peer || peer.sessionId !== msg.sessionId) return;
+    if (!peer || !peer.isCaller || peer.sessionId !== msg.sessionId) return;
     void peer.HandleAnswer({ type: 'answer', sdp: msg.sdp });
   }
 
