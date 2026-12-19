@@ -21,6 +21,7 @@ export class Peer {
     iceServers: IceServerInfo[] = [];
     onConnectionStateChange?: (state: RTCPeerConnectionState) => void;
 
+    private waitingForOpen: File[] = [];
     private pendingCandidates: RTCIceCandidateInit[] = [];
     private lastConnectionState: RTCPeerConnectionState | null = null;
     private readonly fileTransfer: FileTransfer;
@@ -60,7 +61,27 @@ export class Peer {
     }
 
     sendFiles(files: FileList | File[]): void {
-        this.fileTransfer.sendFiles(files);
+        if (this.dc?.readyState === 'open') {
+            this.fileTransfer.sendFiles(files);
+        } else if (
+            this.pc &&
+            this.pc.connectionState !== 'failed' &&
+            this.pc.connectionState !== 'closed' &&
+            (!this.dc || this.dc.readyState === 'connecting')
+        ) {
+            this.waitingForOpen.push(...Array.from(files));
+        }
+    }
+
+    private updateReadiness(): void {
+        const state = this.pc?.connectionState ?? 'closed';
+        const dcState = this.dc?.readyState;
+        this.isConnected = state === 'connected' && dcState === 'open';
+        const reportedState: RTCPeerConnectionState =
+            state === 'connected' && !this.isConnected
+                ? (dcState === 'closing' || dcState === 'closed' ? 'closed' : 'connecting')
+                : state;
+        this.onConnectionStateChange?.(reportedState);
     }
 
     createPeerConnection(): void {
@@ -107,9 +128,8 @@ export class Peer {
             if (!state || state === this.lastConnectionState) return;
 
             this.lastConnectionState = state;
-            this.onConnectionStateChange?.(state);
+            this.updateReadiness();
             if (state === 'connected') {
-                this.isConnected = true;
                 console.log('[WebRTC] peer connected', {
                     sessionId: this.sessionId,
                     peerId: this.peerId,
@@ -120,7 +140,9 @@ export class Peer {
             }
 
             if (state === 'disconnected' || state === 'failed' || state === 'closed') {
-                this.isConnected = false;
+                if (state === 'failed' || state === 'closed') {
+                    this.waitingForOpen = [];
+                }
                 console.warn('[WebRTC] peer not connected', {
                     state,
                     sessionId: this.sessionId,
@@ -152,21 +174,33 @@ export class Peer {
         dc.binaryType = 'arraybuffer';
         dc.addEventListener?.('close', () => this.fileTransfer.destroy(), { once: true });
 
-        dc.onopen = () => {
-            console.log('Data channel opened');
+        const handleOpen = () => {
+            this.updateReadiness();
+            if (this.waitingForOpen.length) {
+                this.fileTransfer.sendFiles(this.waitingForOpen.splice(0));
+            }
         };
+
+        dc.onopen = handleOpen;
 
         dc.onmessage = (event) => {
             void this.fileTransfer.handleIncomingMessage(event.data as string | ArrayBuffer | Blob);
         };
 
         dc.onclose = () => {
-            console.log('Data channel closed');
+            this.waitingForOpen = [];
+            this.fileTransfer.destroy();
+            this.updateReadiness();
         };
 
         dc.onerror = (error) => {
             console.error('Data channel error:', error);
+            dc.close();
         };
+
+        if (dc.readyState === 'open') {
+            handleOpen();
+        }
     }
 
     createDataChannel(): void {
@@ -248,6 +282,7 @@ export class Peer {
     }
 
     destroy(): void {
+        this.waitingForOpen = [];
         this.fileTransfer.destroy();
 
         if (this.dc) {
@@ -491,7 +526,11 @@ class FileTransfer {
         }
 
         this.busy = true;
-        await this.sendFile(file);
+        try {
+            await this.sendFile(file);
+        } catch (error) {
+            this.failSend(error);
+        }
     }
 
     private async sendFile(file: File) {
@@ -540,7 +579,18 @@ class FileTransfer {
         if (!this.chunker || this.chunker.isFileEnd) {
             return;
         }
-        await this.chunker.nextPartition();
+        try {
+            await this.chunker.nextPartition();
+        } catch (error) {
+            this.failSend(error);
+        }
+    }
+
+    private failSend(error: unknown): void {
+        console.error('[WebRTC] file send failed', { peerId: this.peerId, error });
+        this.chunker = null;
+        this.busy = false;
+        void this.dequeueFile();
     }
 
     private sendProgress(progress: number){
