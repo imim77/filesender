@@ -1,6 +1,5 @@
 import { useEffect, useMemo } from 'react';
 import '@fontsource-variable/geist';
-import './prism.css';
 import Navigation from './components/Navigation';
 import QuickShareLayout from './components/QuickShareLayout';
 import { useWebRTCController } from './hooks/useWebRTCController';
@@ -18,7 +17,7 @@ export default function App() {
   }, [controller]);
 
   return (
-    <div className="prism">
+    <div className="h-dvh flex-col overflow-auto px-gutter pb-gutter desktop:flex">
       <Navigation />
       <QuickShareLayout
         state={state}

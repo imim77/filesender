@@ -28,9 +28,9 @@ function dotGrid(rows: string[]) {
     }
   }
   return (
-    <svg viewBox="0 0 90 74">
+    <svg className="absolute inset-[4%] w-[92%]" viewBox="0 0 90 74">
       <g fill="#0f132e" opacity=".29">{dim}</g>
-      <g fill="#fffffa" className="led">{lit}</g>
+      <g fill="#fffffa" className="drop-shadow-[0_0_1px_#ffffffb3]">{lit}</g>
     </svg>
   );
 }
@@ -42,7 +42,24 @@ const icons = {
   desktop: dotGrid(glyphs.desktop),
 };
 
+const colors = {
+  iphone: 'from-[#ffb262] to-[#d45567]',
+  android: 'from-[#8fd7b4] to-[#228a7f]',
+  laptop: 'from-[#9986fa] to-[#684495]',
+  desktop: 'from-[#62cef6] to-[#4663cf]',
+};
+
 export default memo(function DeviceIcon({ model }: { model: string }) {
   const type = deviceType(model);
-  return <span aria-hidden="true" className={`device-icon ${type}`}>{icons[type]}</span>;
+  return (
+    <span
+      aria-hidden="true"
+      className="relative aspect-[1.19] w-[35px] flex-none rounded-[26%/31%] bg-[#f5f5f5] shadow-device
+        xs:w-10 desktop:w-[clamp(52px,8cqw,70px)] short:max-w-[54px]
+        after:absolute after:inset-[6%] after:rounded-[23%/27%] after:bg-gloss after:shadow-gloss"
+    >
+      <span className={`absolute inset-[2.5%] rounded-[inherit] bg-linear-151/srgb to-85% shadow-face ${colors[type]}`} />
+      {icons[type]}
+    </span>
+  );
 });
