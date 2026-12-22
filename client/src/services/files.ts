@@ -7,6 +7,7 @@ export class FileChunker {
     private offset = 0;
     private partitionSize = 0;
     private inProgress = false;
+    private canceled = false;
 
     readonly file: File;
     private readonly onChunk: (chunk: ArrayBuffer) => void;
@@ -41,6 +42,10 @@ export class FileChunker {
         return this.offset;
     }
 
+    cancel(): void {
+        this.canceled = true;
+    }
+
     async nextPartition(): Promise<{ offset: number; fileEnd: boolean }> {
         if (this.inProgress) {
             throw new Error('Partition read already in progress');
@@ -55,7 +60,7 @@ export class FileChunker {
         try {
             while (!this.isFileEnd && !this.isPartitionEnd()) {
                 const chunk = await this.readChunk();
-                if (chunk.byteLength === 0) break;
+                if (this.canceled || chunk.byteLength === 0) break;
 
                 this.offset += chunk.byteLength;
                 this.partitionSize += chunk.byteLength;

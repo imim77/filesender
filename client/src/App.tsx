@@ -1,5 +1,6 @@
 import { useEffect, useMemo } from 'react';
-import githubLogo from './assets/githublogo.svg';
+import '@fontsource-variable/geist';
+import './prism.css';
 import Navigation from './components/Navigation';
 import QuickShareLayout from './components/QuickShareLayout';
 import { useWebRTCController } from './hooks/useWebRTCController';
@@ -17,22 +18,14 @@ export default function App() {
   }, [controller]);
 
   return (
-    <div className="flex h-dvh min-h-0 flex-col bg-muted/30">
-      <Navigation logoSrc={githubLogo} />
-      <div className="flex flex-1 overflow-hidden p-4 md:p-6">
-        <div className="flex w-full flex-col overflow-hidden rounded-xl border bg-background shadow-sm">
-          <QuickShareLayout
-            alias={state.myName || localAlias}
-            browserPeer={localDevice}
-            peers={state.peers}
-            connectionStatus={state.connectionStatus}
-            peerConnectionState={Object.fromEntries(
-              state.peers.map((peer) => [peer.id, controller.connectionLabel(peer.id)])
-            )}
-            onSendFiles={(peerId, files) => controller.sendFiles(peerId, files)}
-          />
-        </div>
-      </div>
+    <div className="prism">
+      <Navigation />
+      <QuickShareLayout
+        state={state}
+        device={localDevice}
+        onSendFiles={(peerId, files) => controller.sendFiles(peerId, files)}
+        onCancel={(peerId) => controller.cancelSend(peerId)}
+      />
     </div>
   );
 }

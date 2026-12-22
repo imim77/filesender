@@ -1,134 +1,52 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useState, type KeyboardEvent, type PointerEvent } from 'react';
 
-type UseSidebarResizeOptions = {
-  defaultWidth?: number;
-  minWidth?: number;
-  maxWidth?: number;
-  collapseThreshold?: number;
-  expandTrigger?: number;
-  overlayStartWidth?: number;
-};
+const min = 224;
 
-export function useSidebarResize({
-  defaultWidth = 300,
-  minWidth = 200,
-  maxWidth = 480,
-  collapseThreshold = 180,
-  expandTrigger = 50,
-  overlayStartWidth = 260,
-}: UseSidebarResizeOptions = {}) {
-  const [isCollapsed, setIsCollapsed] = useState(false);
-  const [isDragging, setIsDragging] = useState(false);
-
-  const widthRef = useRef(defaultWidth);
-  const collapsedRef = useRef(false);
-  const draggingRef = useRef(false);
-  const startXRef = useRef(0);
-  const startWidthRef = useRef(0);
-  const rafRef = useRef<number>(0);
-
-  const sidebarRef = useRef<HTMLDivElement>(null);
-  const overlayRef = useRef<HTMLDivElement>(null);
-
-  const applyWidth = (w: number) => {
-    if (sidebarRef.current) {
-      sidebarRef.current.style.width = `${w}px`;
-    }
-    if (overlayRef.current) {
-      if (w >= overlayStartWidth) {
-        overlayRef.current.style.opacity = '0';
-      } else if (w <= collapseThreshold) {
-        overlayRef.current.style.opacity = '0.75';
-      } else {
-        const progress = 1 - (w - collapseThreshold) / (overlayStartWidth - collapseThreshold);
-        overlayRef.current.style.opacity = String(progress * 0.75);
-      }
-    }
-  };
-
-  const setTransition = (on: boolean) => {
-    const t = on ? 'width 500ms cubic-bezier(0.2, 0, 0, 1)' : 'none';
-    const tO = on ? 'opacity 500ms cubic-bezier(0.2, 0, 0, 1)' : 'none';
-    if (sidebarRef.current) sidebarRef.current.style.transition = t;
-    if (overlayRef.current) overlayRef.current.style.transition = tO;
-  };
-
-  const collapse = () => {
-    collapsedRef.current = true;
-    setIsCollapsed(true);
-    setTransition(true);
-    if (sidebarRef.current) sidebarRef.current.style.width = '0px';
-    if (overlayRef.current) overlayRef.current.style.opacity = '0.75';
-  };
-
-  const expand = () => {
-    collapsedRef.current = false;
-    widthRef.current = defaultWidth;
-    setIsCollapsed(false);
-    setTransition(true);
-    if (sidebarRef.current) sidebarRef.current.style.width = `${defaultWidth}px`;
-    if (overlayRef.current) overlayRef.current.style.opacity = '0';
-  };
-
-  const handleMouseDown = useCallback((e: React.MouseEvent) => {
-    e.preventDefault();
-    draggingRef.current = true;
-    startXRef.current = e.clientX;
-    startWidthRef.current = collapsedRef.current ? 0 : widthRef.current;
-    setTransition(false);
-    setIsDragging(true);
-  }, []);
+export function useSidebarResize() {
+  const [viewport, setViewport] = useState(window.innerWidth);
+  const [preferred, setPreferred] = useState<number>();
+  const max = Math.max(min, Math.min(506, viewport - 484));
+  const width = Math.min(max, preferred ?? Math.max(278, Math.round(viewport * 0.3)));
 
   useEffect(() => {
-    const handleMouseMove = (e: MouseEvent) => {
-      if (!draggingRef.current) return;
-      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    const resize = () => setViewport(window.innerWidth);
+    window.addEventListener('resize', resize);
+    return () => window.removeEventListener('resize', resize);
+  }, []);
 
-      rafRef.current = requestAnimationFrame(() => {
-        const delta = e.clientX - startXRef.current;
-        const newWidth = startWidthRef.current + delta;
+  function toggle() {
+    setPreferred(width ? 0 : undefined);
+  }
 
-        if (collapsedRef.current) {
-          // When collapsed, just need a small drag right to trigger expand
-          if (delta > expandTrigger) {
-            expand();
-            draggingRef.current = false;
-            setIsDragging(false);
-          }
-        } else {
-          if (newWidth < collapseThreshold) {
-            collapse();
-            draggingRef.current = false;
-            setIsDragging(false);
-          } else {
-            const clamped = Math.min(Math.max(newWidth, minWidth), maxWidth);
-            widthRef.current = clamped;
-            applyWidth(clamped);
-          }
-        }
-      });
-    };
+  function onPointerMove(event: PointerEvent<HTMLDivElement>) {
+    if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+    const x = event.clientX - event.currentTarget.parentElement!.getBoundingClientRect().left;
+    setPreferred(x < 150 ? 0 : Math.min(max, Math.max(min, Math.round(x))));
+  }
 
-    const handleMouseUp = () => {
-      if (!draggingRef.current) return;
-      draggingRef.current = false;
-      setIsDragging(false);
-      if (rafRef.current) cancelAnimationFrame(rafRef.current);
-    };
+  function onKeyDown(event: KeyboardEvent) {
+    switch (event.key) {
+      case 'Enter': toggle(); break;
+      case 'ArrowLeft': setPreferred(width <= min ? 0 : Math.max(min, width - 16)); break;
+      case 'ArrowRight': setPreferred(Math.min(max, Math.max(min, width + 16))); break;
+      default: return;
+    }
+    event.preventDefault();
+  }
 
-    document.addEventListener('mousemove', handleMouseMove);
-    document.addEventListener('mouseup', handleMouseUp);
-    return () => {
-      document.removeEventListener('mousemove', handleMouseMove);
-      document.removeEventListener('mouseup', handleMouseUp);
-      if (rafRef.current) cancelAnimationFrame(rafRef.current);
-    };
-  }, [minWidth, maxWidth, collapseThreshold, expandTrigger, overlayStartWidth, defaultWidth]);
-
-  const handleDoubleClick = useCallback(() => {
-    if (collapsedRef.current) expand();
-    else collapse();
-  }, [defaultWidth]);
-
-  return { isCollapsed, isDragging, handleMouseDown, handleDoubleClick, sidebarRef, overlayRef };
+  return {
+    width,
+    separator: {
+      'aria-valuemin': 0,
+      'aria-valuemax': max,
+      'aria-valuenow': width,
+      onPointerDown: (event: PointerEvent<HTMLDivElement>) => {
+        event.preventDefault();
+        event.currentTarget.setPointerCapture(event.pointerId);
+      },
+      onPointerMove,
+      onDoubleClick: toggle,
+      onKeyDown,
+    },
+  };
 }

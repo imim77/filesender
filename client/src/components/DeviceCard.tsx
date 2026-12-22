@@ -1,61 +1,75 @@
 import { useRef } from 'react';
-import { Monitor, Send, Smartphone } from 'lucide-react';
 import type { ClientInfo } from '../services/signaling';
-import { Badge } from './ui/badge';
-import { Button } from './ui/button';
-import { Card, CardContent } from './ui/card';
+import type { OutgoingTransfer } from '../services/webrtc';
+import { deviceLabel } from '../utilis/uaNames';
+import DeviceIcon from './DeviceIcon';
 
 type DeviceCardProps = {
   peer: ClientInfo;
-  connectionStatus: string;
+  ready: boolean;
+  transfer?: OutgoingTransfer;
   onSendFiles: (peerId: string, files: FileList) => void;
+  onCancel: (peerId: string) => void;
 };
 
-function isMobile(peer: ClientInfo): boolean {
-  const model = (peer.deviceModel || '').toLowerCase();
-  return model.includes('mobile') || model.includes('ios') || model.includes('android');
+function formatAmount(size: number, progress: number) {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const index = Math.min(units.length - 1, Math.floor(Math.log10(Math.max(1, size)) / 3));
+  const total = size / 1000 ** index;
+  const format = (n: number) => Number(n.toFixed(index ? 1 : 0));
+  return `${format(total * progress)} / ${format(total)} ${units[index]}`;
 }
 
-function peerName(peer: ClientInfo): string {
-  return peer.alias || peer.deviceModel || peer.deviceType || 'Unnamed device';
-}
-
-export default function DeviceCard({ peer, connectionStatus, onSendFiles }: DeviceCardProps) {
+export default function DeviceCard({ peer, ready, transfer, onSendFiles, onCancel }: DeviceCardProps) {
   const inputRef = useRef<HTMLInputElement>(null);
-  const isConnected = connectionStatus === 'connected';
+  const model = deviceLabel(peer.deviceModel || peer.deviceType || 'Unknown device');
+  const name = peer.alias || 'Unnamed device';
+  const sending = transfer?.status === 'sending';
 
   return (
-    <Card className={isConnected ? 'bg-accent' : undefined}>
-      <CardContent className="flex items-center gap-4 p-4">
-        <div className="flex size-11 shrink-0 items-center justify-center rounded-md border bg-background">
-          {isMobile(peer) ? <Smartphone /> : <Monitor />}
-        </div>
-        <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-medium">{peerName(peer)}</p>
-          <p className="truncate text-sm text-muted-foreground">
-            {peer.deviceModel || peer.deviceType || 'Unknown device'}
-          </p>
-        </div>
-        <Badge variant={isConnected ? 'default' : 'secondary'}>
-          {connectionStatus}
-        </Badge>
-        <Button type="button" variant="outline" onClick={() => inputRef.current?.click()}>
-          <Send data-icon="inline-start" />
-          Send
-        </Button>
+    <article className={sending ? 'sending' : undefined}>
+      <DeviceIcon model={model} />
+      <div className="device-info">
+        <h3>{name}</h3>
+        <p className="system">{model}</p>
+        {transfer && !sending && (
+          <p role="status">{transfer.status === 'failed' ? 'Send failed' : 'Canceled'} · {transfer.name}</p>
+        )}
+      </div>
+      <button
+        type="button"
+        disabled={sending ? !transfer.canCancel : !ready}
+        aria-label={sending ? `Cancel sending to ${name}` : `Send files to ${name}`}
+        onClick={() => sending ? onCancel(peer.id) : inputRef.current?.click()}
+      >
+        {sending ? 'Cancel' : 'Send'}
+      </button>
       <input
         ref={inputRef}
         type="file"
         multiple
-        className="hidden"
-        onChange={(e) => {
-          if (e.target.files?.length) {
-            onSendFiles(peer.id, e.target.files);
-            e.target.value = '';
-          }
+        hidden
+        onChange={({ currentTarget }) => {
+          if (currentTarget.files?.length) onSendFiles(peer.id, currentTarget.files);
+          currentTarget.value = '';
         }}
       />
-      </CardContent>
-    </Card>
+      {sending && (
+        <div className="transfer">
+          <div className="transfer-detail">
+            <span>Sending <strong>{transfer.name}</strong></span>
+            <span>{formatAmount(transfer.size, transfer.progress)}</span>
+          </div>
+          <div
+            className="transfer-track"
+            role="progressbar"
+            aria-label={`Sending ${transfer.name}`}
+            aria-valuenow={Math.round(transfer.progress * 100)}
+          >
+            <div style={{ width: `${transfer.progress * 100}%` }} />
+          </div>
+        </div>
+      )}
+    </article>
   );
 }
