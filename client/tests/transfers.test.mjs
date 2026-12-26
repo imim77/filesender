@@ -74,3 +74,44 @@ test('cancel drops pending reads and queued files, and late replies cannot affec
   assert.equal(transfers.at(-1), null);
   assert.equal(sent.length, 4);
 });
+
+const settle = () => new Promise(resolve => setTimeout(resolve, 20));
+const bytesIn = messages => messages.reduce((total, message) => total + (message.byteLength ?? 0), 0);
+
+test('sending runs ahead of confirmations by a limited amount and continues as they arrive', async () => {
+  const { peer, sent, transfers, open, receive } = createPeer();
+  open();
+  const content = Uint8Array.from({ length: 1_000_000 }, (_, i) => i % 251);
+  peer.sendFiles([new File([content], 'large')]);
+  await settle();
+  assert.equal(bytesIn(sent), 256_000);
+
+  const { transferId } = sent[0];
+  for (let i = 0; i < sent.length; i++) {
+    if (sent[i].type !== 'partition') continue;
+    receive({ type: 'partition-received', offset: sent[i].offset, transferId });
+    await settle();
+  }
+  const received = await new Blob(sent.filter(message => message.byteLength)).arrayBuffer();
+  assert.deepEqual(new Uint8Array(received), content);
+  receive({ type: 'transfer-complete', transferId });
+  assert.equal(transfers.at(-1), null);
+});
+
+test('canceling while running ahead stops the file and lets the next one send in full', async () => {
+  const { peer, sent, open, receive } = createPeer();
+  open();
+  peer.sendFiles([new File([new Uint8Array(1_000_000)], 'first')]);
+  await settle();
+  const { transferId } = sent[0];
+  peer.cancelSend();
+  sent.length = 0;
+
+  const content = new Uint8Array(200_000).fill(7);
+  peer.sendFiles([new File([content], 'second')]);
+  receive({ type: 'partition-received', offset: 64_000, transferId });
+  await settle();
+
+  const received = await new Blob(sent.filter(message => message.byteLength)).arrayBuffer();
+  assert.deepEqual(new Uint8Array(received), content);
+});

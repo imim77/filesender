@@ -18,6 +18,14 @@ type TransferMessage = { transferId?: number } & (
     | { type: 'transfer-complete' }
 );
 
+// Bytes that may be sent before the receiver confirms them. Too few leave the connection
+// idle between confirmations; too many overflow router buffers, and WebRTC recovers slowly.
+const INITIAL_WINDOW = 256_000;
+const MIN_WINDOW = 128_000;
+const MAX_WINDOW = 4_000_000;
+// Measured: 1.25 keeps the connection busy, while 1.5 can already overload a slow, unstable one.
+const WINDOW_GAIN = 1.25;
+
 export class Peer {
     pc: RTCPeerConnection | null = null;
     dc: RTCDataChannel | null = null;
@@ -407,6 +415,11 @@ class FileTransfer {
     private chunker: FileChunker | null = null;
     private outgoingId = 0;
     private progress = 0;
+    private window = INITIAL_WINDOW;
+    private bytesConfirmed = 0;
+    private shortestDelay = Infinity;
+    private bytesPerMs = 0;
+    private readonly unconfirmed = new Map<number, { sentAt: number; confirmedBefore: number }>();
     private digester: FileDigester | null = null;
     private incomingId?: number;
     private lastProgress = 0;
@@ -474,7 +487,8 @@ class FileTransfer {
         if (!this.chunker || (transferId !== undefined && transferId !== this.outgoingId)) return;
         switch (parsed.type) {
             case 'partition-received':
-                if (parsed.offset === this.chunker.bytesProcessed) await this.sendNextPartition();
+                this.confirmPartition(parsed.offset);
+                await this.sendPartitions();
                 break;
             case 'progress':
                 if (Number.isFinite(parsed.progress) && parsed.progress > this.progress && parsed.progress <= 1) {
@@ -509,27 +523,51 @@ class FileTransfer {
         this.chunker = new FileChunker(
             file,
             this.options.sendRaw,
-            (offset) => this.sendJSON({ type: 'partition', offset, transferId }),
+            (offset) => {
+                this.unconfirmed.set(offset, { sentAt: performance.now(), confirmedBefore: this.bytesConfirmed });
+                this.sendJSON({ type: 'partition', offset, transferId });
+            },
         );
+        this.bytesConfirmed = 0;
+        this.unconfirmed.clear();
         this.publishProgress();
         try {
             this.sendJSON({ type: 'header', name: file.name, mime: file.type, size: file.size, transferId });
-            void this.sendNextPartition();
+            void this.sendPartitions();
         } catch {
             this.stopSend('failed');
         }
     }
 
-    private async sendNextPartition(): Promise<void> {
+    private async sendPartitions(): Promise<void> {
         const current = this.chunker;
-        if (!current || current.isFileEnd) return;
+        if (!current || current.isFileEnd || current.isReading) return;
         try {
-            await current.nextPartition();
+            while (
+                this.chunker === current && !current.isFileEnd
+                && current.bytesProcessed - this.bytesConfirmed < this.window
+            ) {
+                await current.nextPartition();
+            }
             // The last chunk can no longer be recalled while awaiting confirmation.
             if (this.chunker === current && current.isFileEnd) this.publishProgress();
         } catch {
             if (this.chunker === current) this.stopSend('failed');
         }
+    }
+
+    // Sizes the window from the measured speed and the shortest round trip seen on this connection.
+    private confirmPartition(offset: number): void {
+        const partition = this.unconfirmed.get(offset);
+        if (!partition) return;
+        this.unconfirmed.delete(offset);
+        this.bytesConfirmed = offset;
+
+        const delay = Math.max(1, performance.now() - partition.sentAt);
+        this.shortestDelay = Math.min(this.shortestDelay, delay);
+        this.bytesPerMs = Math.max(this.bytesPerMs * 0.98, (offset - partition.confirmedBefore) / delay);
+        const window = WINDOW_GAIN * this.bytesPerMs * this.shortestDelay;
+        this.window = Math.min(MAX_WINDOW, Math.max(MIN_WINDOW, window));
     }
 
     private publishProgress(): void {
