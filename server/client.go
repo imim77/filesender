@@ -135,15 +135,7 @@ func serveWs(core *Core, upgrader *websocket.Upgrader, w http.ResponseWriter, r 
 		externalIceServers = nil
 	}
 
-	client.core.register <- client
-	peers, _ := core.getPeers(client.info.Id)
-	client.send <- HelloMessage{
-		Type:       "HELLO",
-		Client:     client.info,
-		Peers:      peers,
-		IceServers: externalIceServers,
-	}
-	client.core.broadcast <- JoinMessage{Type: "JOIN", Peer: client.info}
+	client.core.register <- registration{client: client, iceServers: externalIceServers}
 
 	go client.writePump()
 	go client.readPump()
