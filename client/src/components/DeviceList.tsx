@@ -1,4 +1,5 @@
 import { Radio } from 'lucide-react';
+import { cn } from '../lib/utils';
 import type { WebRTCControllerSnapshot } from '../services/webrtccontroller';
 import DeviceCard from './DeviceCard';
 
@@ -35,10 +36,15 @@ export default function DeviceList({ state, onSendFiles, onCancel }: DeviceListP
   return (
     <section
       aria-label="Available peers"
-      className="col-start-2 row-start-1 flex min-w-0 flex-1 flex-col justify-center overflow-hidden rounded-panel
+      className="col-start-2 row-start-1 flex min-w-0 flex-1 flex-col overflow-hidden rounded-panel
         bg-card p-2.5 xs:p-[clamp(12px,4vw,26px)] desktop:px-6 desktop:py-[min(4dvh,4.5vw)] wide:px-[clamp(20px,4.5vw,85px)]"
     >
-      <div className="@container mx-auto w-full max-w-[970px] overflow-auto text-muted-foreground [scrollbar-width:thin]">
+      <div
+        className={cn(
+          '@container mx-auto w-full max-w-[970px] overflow-auto text-muted-foreground [scrollbar-width:thin]',
+          peers.length === 0 && 'my-auto',
+        )}
+      >
         {peers.length === 0 ? <EmptyState status={connectionStatus} /> : (
           <>
             <header className="flex items-center justify-between gap-[15px] px-[5px] pt-gutter pb-5.5
