@@ -6,7 +6,7 @@ import {
   SignalingConnection,
   type WsServerMessage,
 } from './signaling';
-import { Peer } from './webrtc';
+import { Peer, type OutgoingTransfer } from './webrtc';
 
 type PeerStatus = 'connected' | 'not connected';
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected';
@@ -17,6 +17,7 @@ export type WebRTCControllerSnapshot = {
   myName: string;
   peers: ClientInfo[];
   peerConnectionState: Record<string, PeerStatus>;
+  transfers: Partial<Record<string, OutgoingTransfer>>;
 };
 
 export class WebRTCController {
@@ -29,6 +30,7 @@ export class WebRTCController {
   private detachedPeers = new Set<Peer>();
   private peerNameSnapshots = new WeakMap<Peer, { refresh: () => void; freeze: () => void }>();
   private peerConnectionState: Record<string, PeerStatus> = {};
+  private transfers: WebRTCControllerSnapshot['transfers'] = {};
   private signaling: SignalingConnection;
   private snapshot: WebRTCControllerSnapshot = this.createSnapshot();
 
@@ -52,6 +54,7 @@ export class WebRTCController {
         this.peerConnections.clear();
         this.peers = [];
         this.peerConnectionState = {};
+        this.transfers = {};
         this.notify();
       },
       onError: (error) => {
@@ -78,6 +81,7 @@ export class WebRTCController {
       myName: this.myName,
       peers: [...this.peers],
       peerConnectionState: { ...this.peerConnectionState },
+      transfers: { ...this.transfers },
     };
   }
 
@@ -96,6 +100,7 @@ export class WebRTCController {
     this.signaling.destroy();
     this.peers = [];
     this.peerConnectionState = {};
+    this.transfers = {};
     this.connectionStatus = 'disconnected';
     this.notify();
   }
@@ -152,6 +157,7 @@ export class WebRTCController {
           this.peerConnections.delete(msg.peerId);
         }
         this.removePeerConnectionState(msg.peerId);
+        delete this.transfers[msg.peerId];
         this.peers = this.peers.filter((p) => p.id !== msg.peerId);
         this.notify();
         return;
@@ -242,6 +248,7 @@ export class WebRTCController {
   }
 
   private constructPeer(peerId: string, sessionId: string): Peer {
+    delete this.transfers[peerId];
     let lastName = peerId;
     let frozen = false;
     const sender = () => {
@@ -262,6 +269,13 @@ export class WebRTCController {
         if (this.setPeerConnectionState(peerId, status)) {
           this.notify();
         }
+      },
+      onTransfer: (transfer) => {
+        // A replaced peer must not change what is shown for the new one.
+        if (this.peerConnections.get(peerId) !== peer) return;
+        if (transfer) this.transfers[peerId] = transfer;
+        else delete this.transfers[peerId];
+        this.notify();
       },
     });
     peer.iceServers = this.signaling.getIceServers();
