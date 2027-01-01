@@ -8,6 +8,7 @@ const vite = await createServer({
   optimizeDeps: { noDiscovery: true },
 });
 after(() => vite.close());
+globalThis.window = new EventTarget();
 const { WebRTCController } = await vite.ssrLoadModule('/src/services/webrtccontroller.ts');
 const { Peer } = await vite.ssrLoadModule('/src/services/webrtc.ts');
 
