@@ -94,6 +94,9 @@ func (c *Client) readPump() {
 			if msg.Target != "" {
 				c.core.sendTo(msg.Target, msg, c)
 			}
+		case "LEAVE":
+			// A proxy can report a closed connection many seconds late. Core closes this one.
+			return
 		}
 	}
 }

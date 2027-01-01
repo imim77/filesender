@@ -7,6 +7,7 @@ const vite = await createServer({
   optimizeDeps: { noDiscovery: true },
 });
 after(() => vite.close());
+globalThis.window = new EventTarget();
 const { WebRTCController } = await vite.ssrLoadModule('/src/services/webrtccontroller.ts');
 const { getItems, remove } = await vite.ssrLoadModule('/src/services/incomingFiles.ts');
 const tick = () => new Promise(resolve => setImmediate(resolve));
