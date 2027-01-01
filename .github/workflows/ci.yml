@@ -1,0 +1,70 @@
+name: CI/CD
+
+on:
+  pull_request:
+  push:
+    branches: [main, develop]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  client:
+    name: Client
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      - run: npm ci
+      - run: npm run check
+      # main has no client tests until develop is merged.
+      - run: npm test --if-present
+      - run: npm run build
+
+  server:
+    name: Server
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: go build ./...
+
+  # Netlify builds and publishes the client from main on its own.
+  deploy-server:
+    name: Deploy server to Render
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [client, server]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Trigger the deploy of this commit
+        env:
+          DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$DEPLOY_HOOK" ]; then
+            echo "::notice::RENDER_DEPLOY_HOOK_URL is not set, so this workflow did not deploy the server."
+            exit 0
+          fi
+          curl --fail --silent --show-error --output /dev/null --max-time 60 \
+            --request POST "${DEPLOY_HOOK}&ref=${GITHUB_SHA}"
