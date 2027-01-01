@@ -152,3 +152,32 @@ func TestLogsContainNoSDPOrCandidates(t *testing.T) {
 		}
 	}
 }
+
+func TestServerExitsWhenPortIsTaken(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	server := startServerProcess(t, listener.Addr().String())
+	if code := server.wait(t); code != 1 {
+		t.Errorf("exit code = %d, want 1", code)
+	}
+	if output := server.output.String(); !strings.Contains(output, "error listening and serving") {
+		t.Errorf("server output does not explain the failure:\n%s", output)
+	}
+}
+
+func TestServerShutsDownOnInterrupt(t *testing.T) {
+	server := startServerProcess(t, freeAddr(t))
+	server.waitUntilReady(t)
+	dial(t, server.url) // an open connection must not block the shutdown
+
+	if err := server.cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	if code := server.wait(t); code != 0 {
+		t.Errorf("exit code = %d, want 0:\n%s", code, server.output)
+	}
+}
