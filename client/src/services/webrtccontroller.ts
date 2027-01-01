@@ -91,6 +91,10 @@ export class WebRTCController {
     peer.sendFiles(files);
   }
 
+  cancelSend(peerId: string): void {
+    this.peerConnections.get(peerId)?.cancelSend();
+  }
+
   connectionLabel(peerId: string): PeerStatus {
     return this.peerConnectionState[peerId] ?? 'not connected';
   }

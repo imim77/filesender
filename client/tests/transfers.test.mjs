@@ -211,3 +211,94 @@ for (const reason of ['LEFT', 'signaling loss']) {
     assert.deepEqual(transfers().b, shown);
   });
 }
+
+test('cancel while waiting for consent drops queued files, and a late accept cannot affect a retry', async t => {
+  const { peer, sent, transfers, receive } = createPeer(t);
+  peer.sendFiles([new File(['first'], 'first'), new File(['second'], 'second')]);
+  peer.cancelSend();
+  assert.deepEqual(transfers.at(-1), { status: 'canceled', name: 'first' });
+  assert.deepEqual(sent.at(-1), { type: 'cancel', id: 1 });
+  assert.ok(peer.fileTransfer.isIdle());
+  await tick();
+  assert.equal(sent.length, 2);
+
+  peer.sendFiles([new File(['retry'], 'retry')]);
+  receive({ type: 'accept', id: 1 });
+  await tick();
+  assert.equal(transfers.at(-1).status, 'waiting');
+  receive({ type: 'accept', id: 2 });
+  await tick();
+  assert.deepEqual(sent.slice(2).map(data => data.type ?? new TextDecoder().decode(data)), ['file-offer', 'retry']);
+});
+
+test('cancel during sending drops pending reads, and late replies cannot affect a retry', async t => {
+  const { peer, sent, transfers, receive } = createPeer(t);
+  peer.sendFiles([new File(['first'], 'first'), new File(['second'], 'second')]);
+  receive({ type: 'accept', id: 1 });
+  peer.cancelSend();
+  assert.deepEqual(transfers.at(-1), { status: 'canceled', name: 'first' });
+  assert.ok(peer.fileTransfer.isIdle());
+
+  peer.sendFiles([new File(['retry'], 'retry')]);
+  receive({ type: 'accept', id: 2 });
+  await tick();
+  assert.deepEqual(sent.map(data => data.type ?? new TextDecoder().decode(data)), [
+    'file-offer', 'cancel', 'file-offer', 'retry',
+  ]);
+  receive({ type: 'progress', id: 1, progress: 1 });
+  receive({ type: 'file-received', id: 1 });
+  assert.equal(transfers.at(-1).name, 'retry');
+  assert.equal(transfers.at(-1).progress, 0);
+
+  // The last chunk is already sent, so there is nothing left to cancel.
+  peer.cancelSend();
+  assert.equal(transfers.at(-1).status, 'sending');
+  receive({ type: 'file-received', id: 2 });
+  assert.equal(transfers.at(-1), null);
+});
+
+test('cancel drops files that are still waiting for the data channel', async t => {
+  const { peer, sent, open } = createPeer(t, 'connecting');
+  peer.sendFiles([new File(['a'], 'a')]);
+  peer.cancelSend();
+  open();
+  await tick();
+  assert.equal(sent.length, 0);
+});
+
+test('the controller cancels only the selected device', async t => {
+  const { controller, transfers, connect } = createController(t);
+  const b = connect('b');
+  connect('c');
+  controller.sendFiles('b', [new File(['b'], 'for-b')]);
+  controller.sendFiles('c', [new File(['c'], 'for-c')]);
+  controller.cancelSend('b');
+  controller.cancelSend('unknown');
+  assert.deepEqual(b.sent.at(-1), { type: 'cancel', id: 1 });
+  assert.deepEqual(transfers().b, { status: 'canceled', name: 'for-b' });
+  assert.equal(transfers().c.status, 'waiting');
+});
+
+for (const stage of ['waiting', 'sending']) {
+  test(`cancel while ${stage} on a detached peer closes it after the 10s idle timeout`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { peer, channel, receive } = createPeer(t);
+    let closed = false;
+    peer.sendFiles([new File([new Uint8Array(2_000_000)], 'large')]);
+    if (stage === 'sending') {
+      receive({ type: 'accept', id: 1 });
+      await tick();
+    }
+    peer.detachSignaling(() => { closed = true; });
+    // As in a browser, the cancel message itself stays buffered for a moment.
+    channel.send = data => { channel.bufferedAmount += data.length; };
+    peer.cancelSend();
+    assert.ok(peer.fileTransfer.isIdle());
+    channel.bufferedAmount = 0;
+    channel.onbufferedamountlow();
+    t.mock.timers.tick(9_999);
+    assert.equal(closed, false);
+    t.mock.timers.tick(1);
+    assert.equal(closed, true);
+  });
+}
