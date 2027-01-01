@@ -96,6 +96,11 @@ export class Peer {
         }
     }
 
+    cancelSend(): void {
+        this.waitingForOpen = [];
+        this.fileTransfer.cancelSend();
+    }
+
     private updateReadiness(): void {
         const state = this.pc?.connectionState ?? 'closed';
         const dcState = this.dc?.readyState;
@@ -210,6 +215,10 @@ export class Peer {
             this.refreshIdleTimer();
             void this.fileTransfer.handleIncomingMessage(event.data as string | ArrayBuffer | Blob);
         };
+
+        // Sending a message fills the buffer, so an idle detached peer gets the
+        // short timeout only once that message has left.
+        dc.onbufferedamountlow = () => this.refreshIdleTimer();
 
         dc.onclose = () => {
             if (this.onDetachedClose) {
@@ -394,6 +403,7 @@ export class Peer {
         if (this.dc) {
             this.dc.onopen = null;
             this.dc.onmessage = null;
+            this.dc.onbufferedamountlow = null;
             this.dc.onclose = null;
             this.dc.onerror = null;
             this.dc.close();
@@ -590,6 +600,23 @@ class FileTransfer {
         void this.dequeueFile();
     }
 
+    cancelSend(): void {
+        const file = this.pending?.file ?? this.chunker?.file;
+        if (!file || this.chunker?.isFileEnd) return;
+        this.clearPending();
+        this.chunker?.cancel();
+        this.chunker = null;
+        this.filesQueue = [];
+        this.busy = false;
+        try {
+            this.sendJSON({ type: 'cancel', id: this.outgoingId });
+        } catch {
+            // A closed channel also releases the receiver's partial download.
+        }
+        this.onTransfer?.({ status: 'canceled', name: file.name });
+        this.onStateChange?.();
+    }
+
     async handleIncomingMessage(message: string | ArrayBuffer | Blob): Promise<void> {
         if (typeof message !== 'string') {
             this.onChunkReceived(message);
@@ -657,6 +684,7 @@ class FileTransfer {
         this.cancelIncoming();
         this.filesQueue = [];
         this.busy = false;
+        this.chunker?.cancel();
         this.chunker = null;
         this.lastProgress = 0;
         if (interrupted) this.onTransfer?.({ status: 'failed', name: interrupted.name });
