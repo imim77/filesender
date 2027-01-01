@@ -11,22 +11,26 @@ const vite = await createServer({
 after(() => vite.close());
 const { default: Layout } = await vite.ssrLoadModule('/src/components/QuickShareLayout.tsx');
 
-for (const [connectionStatus, label, title] of [
-  ['connecting', 'Connecting to server…', 'Devices will appear here'],
-  ['connected', 'Connected to server', 'No other devices found'],
-  ['disconnected', 'Disconnected from server', 'Device discovery unavailable'],
+for (const [connectionStatus, title, description] of [
+  ['connecting', 'Looking for peers', 'Connecting to the sharing service…'],
+  ['connected', 'No peers found', 'Open Filesender in another browser'],
+  ['disconnected', 'Connection lost', 'Filesender will try again automatically.'],
 ]) {
-  test(`mobile and desktop show the correct discovery state when ${connectionStatus}`, () => {
+  test(`shows the device and the correct discovery state when ${connectionStatus}`, () => {
     const html = renderToStaticMarkup(createElement(Layout, {
-      alias: 'Moon Walker', browserPeer: 'Linux | Firefox', connectionStatus,
-      peers: [], peerConnectionState: {}, onSendFiles() {},
+      state: {
+        connectionStatus, myId: 'me', myName: 'Moon Walker',
+        peers: [], peerConnectionState: {}, transfers: {},
+      },
+      device: 'Linux | Firefox', onSendFiles() {}, onCancel() {},
     }));
-    assert.equal(html.match(/role="status"/g)?.length, 2);
-    assert.ok(html.includes(label));
-    assert.equal(html.split(title).length - 1, 2);
-    assert.doesNotMatch(html, /Bluetooth|Quick Share|same network/i);
+    assert.ok(html.includes('Moon Walker'));
+    assert.equal(html.match(/role="status"/g)?.length, 1);
+    assert.equal(html.split(title).length - 1, 1);
+    assert.ok(html.includes(description));
+    assert.doesNotMatch(html, /Bluetooth|Quick Share/i);
     if (connectionStatus !== 'connected') {
-      assert.doesNotMatch(html, /No other devices found|0 total/);
+      assert.doesNotMatch(html, /No peers found|Discoverable/);
     }
   });
 }

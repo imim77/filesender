@@ -1,39 +1,16 @@
-type NavigationProps = {
-  logoSrc?: string;
-  logoAlt?: string;
-  aboutHref?: string;
-  className?: string;
-};
+import { ArrowUpRight } from 'lucide-react';
 
-export default function Navigation({
-  logoSrc = '',
-  logoAlt = 'Filesender',
-  aboutHref = '#',
-  className = '',
-}: NavigationProps) {
+export default function Navigation() {
   return (
-    <header data-slot="navigation" className={`shrink-0 border-b bg-background ${className}`.trim()}>
-      <nav className="flex w-full items-center justify-between gap-4 px-4 py-3 md:px-6">
-        <div className="flex min-w-0 items-center gap-3">
-          {logoSrc ? (
-            <a
-              href="https://github.com/imim77/filesender"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="rounded-sm outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/50"
-            >
-              <img src={logoSrc} alt={logoAlt} className="h-8" />
-            </a>
-          ) : null}
-          <span className="truncate text-sm font-semibold">Filesender</span>
-        </div>
-          <a
-            href={aboutHref}
-          className="shrink-0 rounded-sm text-sm font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50"
-          >
-            About project
-          </a>
-      </nav>
-    </header>
+    <nav className="flex h-[clamp(58px,5.1vw,80px)] flex-none items-center justify-end px-[15px] desktop:px-[clamp(24px,3.8vw,64px)]">
+      <a
+        className="flex items-center gap-1 text-[13px] tracking-caption underline-offset-4 hover:underline desktop:text-caption"
+        href="https://github.com/imim77/filesender#readme"
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        About project <ArrowUpRight size={15} aria-hidden />
+      </a>
+    </nav>
   );
 }

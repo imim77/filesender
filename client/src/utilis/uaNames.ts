@@ -56,3 +56,8 @@ export function getDeviceType(userAgent: string){
     }
 }
 
+
+// Older peers advertise the OS and browser separated by a pipe.
+export function deviceLabel(model: string) {
+    return model.replace(/\s*[|·]\s*/, ', ');
+}
