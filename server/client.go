@@ -42,6 +42,8 @@ type Client struct {
 	core *Core
 	conn *websocket.Conn
 	send chan any
+	// closeMessage is sent when send is closed, and is set only before that.
+	closeMessage []byte
 	// info is changed only through Core.updateInfo, on the readPump goroutine.
 	// Every other goroutine must hold core.mu to read it.
 	info ClientInfo
@@ -49,6 +51,13 @@ type Client struct {
 
 func newClient(connection *websocket.Conn, core *Core) *Client {
 	return &Client{core: core, conn: connection, send: make(chan any, 256)}
+}
+
+// closeGoingAway ends the connection with code 1001, which tells the client to reconnect.
+// Only Core can call it.
+func (c *Client) closeGoingAway() {
+	c.closeMessage = websocket.FormatCloseMessage(websocket.CloseGoingAway, "")
+	close(c.send)
 }
 
 func (c *Client) readPump() {
@@ -100,11 +109,11 @@ func (c *Client) writePump() {
 	for {
 		select {
 		case message, ok := <-c.send:
+			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if !ok {
-				c.conn.WriteMessage(websocket.CloseMessage, []byte{})
+				c.conn.WriteMessage(websocket.CloseMessage, c.closeMessage)
 				return
 			}
-			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := c.conn.WriteJSON(message); err != nil {
 				return
 			}
@@ -136,8 +145,5 @@ func serveWs(core *Core, upgrader *websocket.Upgrader, w http.ResponseWriter, r 
 	}
 
 	client.core.register <- registration{client: client, iceServers: externalIceServers}
-
-	go client.writePump()
 	go client.readPump()
-
 }

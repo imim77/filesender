@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -17,7 +19,7 @@ import (
 )
 
 func run(ctx context.Context, stdout, stderr io.Writer) error {
-	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt)
+	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
 	if err := godotenv.Load(".env"); err != nil && !os.IsNotExist(err) {
@@ -69,9 +71,18 @@ func run(ctx context.Context, stdout, stderr io.Writer) error {
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelShutdown()
 
+	// Shutdown does not close WebSocket connections, and it can wait for an unfinished request
+	// until the deadline, so they are closed at the same time.
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		if err := core.shutdown(shutdownCtx); err != nil {
+			fmt.Fprintf(stderr, "error closing WebSocket connections: %s\n", err)
+		}
+	})
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		fmt.Fprintf(stderr, "error shutting down http server: %s\n", err)
 	}
+	wg.Wait()
 	return nil
 }
 
