@@ -389,7 +389,7 @@ test('sendProgress and partition-received errors on closed channel do not cause 
 
   failSends = true;
   channel.onmessage({ data: new Blob(['12345']) });
-  channel.onmessage({ data: JSON.stringify({ type: 'partition', offset: 5 }) });
+  channel.onmessage({ data: JSON.stringify({ type: 'partition', id: 1, offset: 5 }) });
   await tick();
 
   assert.equal(unhandled, 0);
@@ -406,4 +406,88 @@ test('dismiss releases the last download while the peer stays open', async t => 
   remove(getItems()[0]);
   assert.equal(getItems().length, 0);
   assert.equal(receiver.dc.readyState, 'open');
+});
+
+test('late acknowledgement and progress from a previous transfer do not affect the next one', async t => {
+  const sent = [];
+  const progress = [];
+  let failNextSend = false;
+  const peer = new Peer({
+    signaling: {}, peerId: 'remote', sessionId: 'session',
+    requestConsent: async () => false,
+    onFileReceived: () => {},
+  });
+  const channel = {
+    readyState: 'open',
+    close() {},
+    send(data) {
+      if (failNextSend) {
+        failNextSend = false;
+        throw new Error('send failed');
+      }
+      sent.push(typeof data === 'string' ? JSON.parse(data) : { type: 'bytes' });
+    },
+  };
+  peer.setupDataChannel(channel);
+  peer.fileTransfer.onProgress = value => progress.push(value);
+  t.after(() => peer.destroy());
+
+  const receive = message => channel.onmessage({ data: JSON.stringify(message) });
+  const settle = async () => { for (let i = 0; i < 100; i += 1) await tick(); };
+  const waitFor = async predicate => {
+    for (let i = 0; i < 1000 && !sent.some(predicate); i += 1) await tick();
+    assert.ok(sent.some(predicate));
+  };
+  const partitions = id => sent.filter(message => message.type === 'partition' && message.id === id).length;
+
+  const content = new Uint8Array(3_000_000);
+  peer.sendFiles([new File([content], 'old'), new File([content], 'new')]);
+  receive({ type: 'accept', id: 1 });
+  await waitFor(message => message.type === 'partition' && message.id === 1);
+
+  // The first transfer ends early, while its acknowledgements can still be in flight.
+  failNextSend = true;
+  receive({ type: 'partition-received', id: 1, offset: 1_024_000 });
+  await waitFor(message => message.type === 'file-offer' && message.id === 2);
+  receive({ type: 'progress', id: 1, progress: 0.4 });
+  receive({ type: 'accept', id: 2 });
+  await waitFor(message => message.type === 'partition' && message.id === 2);
+
+  const sentBefore = sent.length;
+  receive({ type: 'partition-received', id: 1, offset: 1_024_000 });
+  receive({ type: 'progress', id: 1, progress: 0.5 });
+  await settle();
+  assert.equal(sent.length, sentBefore);
+  assert.deepEqual(progress, []);
+
+  receive({ type: 'partition-received', id: 2, offset: 1_024_000 });
+  receive({ type: 'progress', id: 2, progress: 0.25 });
+  await settle();
+  assert.equal(partitions(2), 2);
+  assert.deepEqual(progress, [0.25]);
+});
+
+test('receiver returns the transfer id in acknowledgements and progress', async t => {
+  const sent = [];
+  const receiver = new Peer({
+    signaling: {}, peerId: 'a', sessionId: 'session',
+    requestConsent: async () => true,
+    onFileReceived: () => {},
+  });
+  const channel = { readyState: 'open', close() {}, send: data => sent.push(JSON.parse(data)) };
+  receiver.setupDataChannel(channel);
+  t.after(() => receiver.destroy());
+
+  channel.onmessage({ data: JSON.stringify({ type: 'file-offer', id: 7, name: 'x.txt', size: 10 }) });
+  await tick();
+  channel.onmessage({ data: new Blob(['12345']) });
+  channel.onmessage({ data: JSON.stringify({ type: 'partition', id: 6, offset: 5 }) });
+  channel.onmessage({ data: JSON.stringify({ type: 'partition', id: 7, offset: 5 }) });
+  await tick();
+
+  assert.deepEqual(sent, [
+    { type: 'accept', id: 7 },
+    { type: 'progress', id: 7, progress: 0.5 },
+    { type: 'partition-received', id: 7, offset: 5 },
+  ]);
 });
