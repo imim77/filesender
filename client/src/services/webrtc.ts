@@ -8,6 +8,13 @@ type TransferMessage =
     | { type: 'partition-received'; id: number; offset: number }
     | { type: 'progress'; id: number; progress: number };
 
+export type OutgoingTransfer =
+    | { status: 'waiting' | 'sending'; name: string; size: number; progress: number; canCancel: boolean }
+    | { status: 'declined' | 'expired' | 'canceled' | 'failed'; name: string };
+
+// null clears the entry once every queued file has been delivered.
+type TransferListener = (transfer: OutgoingTransfer | null) => void;
+
 type RequestConsent = (file: FileMeta, signal: AbortSignal) => Promise<boolean>;
 
 const DETACHED_IDLE_TIMEOUT_MS = 10_000;
@@ -23,6 +30,7 @@ export class Peer {
     isCaller = false;
     iceServers: IceServerInfo[] = [];
     onConnectionStateChange?: (state: RTCPeerConnectionState) => void;
+    onTransfer?: TransferListener;
 
     private onDetachedClose?: () => void;
     private idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -39,6 +47,7 @@ export class Peer {
         onConnectionStateChange,
         requestConsent,
         onFileReceived,
+        onTransfer,
     }: {
         signaling: SignalingConnection;
         peerId: string;
@@ -46,11 +55,13 @@ export class Peer {
         requestConsent: RequestConsent;
         onFileReceived: (file: ReceivedFile) => void;
         onConnectionStateChange?: (state: RTCPeerConnectionState) => void;
+        onTransfer?: TransferListener;
     }) {
         this.signaling = signaling;
         this.peerId = peerId;
         this.sessionId = sessionId;
         this.onConnectionStateChange = onConnectionStateChange;
+        this.onTransfer = onTransfer;
 
         this.fileTransfer = new FileTransfer({
             peerId,
@@ -62,6 +73,9 @@ export class Peer {
             },
             onTransferCompleted: () => {
                 console.log('[WebRTC] file received by peer', { peerId: this.peerId, sessionId: this.sessionId });
+            },
+            onTransfer: (transfer) => {
+                this.onTransfer?.(transfer);
             },
             onStateChange: () => {
                 this.refreshIdleTimer();
@@ -310,6 +324,7 @@ export class Peer {
 
     detachSignaling(onClose: () => void): void {
         this.onDetachedClose = onClose;
+        this.onTransfer = undefined;
         this.onConnectionStateChange = state => {
             if (state === 'closed' || state === 'failed') this.destroy();
         };
@@ -519,6 +534,7 @@ class FileTransfer {
     onFileReceived?: (file: ReceivedFile) => void;
     onProgress?: (progress: number) => void;
     onTransferCompleted?: () => void;
+    private onTransfer?: TransferListener;
     private onStateChange?: () => void;
 
     private requestConsent: RequestConsent;
@@ -529,6 +545,7 @@ class FileTransfer {
     private filesQueue: File[] = [];
     private busy = false;
     private chunker: FileChunker | null = null;
+    private outgoingProgress = 0;
     private digester: FileDigester | null = null;
     private lastProgress = 0;
 
@@ -539,6 +556,7 @@ class FileTransfer {
         onFileReceived?: (file: ReceivedFile) => void;
         onProgress?: (progress: number) => void;
         onTransferCompleted?: () => void;
+        onTransfer?: TransferListener;
         onStateChange?: () => void;
     }) {
         this.requestConsent = opts.requestConsent;
@@ -547,6 +565,7 @@ class FileTransfer {
         this.onFileReceived = opts.onFileReceived;
         this.onProgress = opts.onProgress;
         this.onTransferCompleted = opts.onTransferCompleted;
+        this.onTransfer = opts.onTransfer;
         this.onStateChange = opts.onStateChange;
     }
 
@@ -602,12 +621,15 @@ class FileTransfer {
                 if (parsed.id !== this.outgoingId || !this.pending) return;
                 await this.startSending(this.pending.file);
                 return;
-            case 'decline':
+            case 'decline': {
                 if (parsed.id !== this.outgoingId || !this.pending) return;
+                const { name } = this.pending.file;
                 this.clearPending();
+                this.onTransfer?.({ status: 'declined', name });
                 console.info('[WebRTC] file declined', this.peerId);
                 await this.dequeueFile();
                 return;
+            }
             case 'partition':
                 if (this.incoming?.id !== parsed.id) return;
                 this.onReceivedPartitionEnd(parsed.id, parsed.offset);
@@ -618,7 +640,7 @@ class FileTransfer {
                 return;
             case 'progress':
                 if (parsed.id !== this.outgoingId || !this.chunker) return;
-                this.onDownloadProgress(parsed.progress);
+                this.onOutgoingProgress(parsed.progress);
                 return;
             case 'file-received':
                 if (parsed.id !== this.outgoingId || !this.chunker?.isFileEnd) return;
@@ -630,12 +652,14 @@ class FileTransfer {
     }
 
     destroy(): void {
+        const interrupted = this.pending?.file ?? this.chunker?.file;
         this.clearPending();
         this.cancelIncoming();
         this.filesQueue = [];
         this.busy = false;
         this.chunker = null;
         this.lastProgress = 0;
+        if (interrupted) this.onTransfer?.({ status: 'failed', name: interrupted.name });
     }
 
     private async dequeueFile() {
@@ -650,11 +674,12 @@ class FileTransfer {
         try {
             await this.sendFile(file);
         } catch (error) {
-            this.failSend(error);
+            this.failSend(file, error);
         }
     }
 
     private async sendFile(file: File) {
+        this.outgoingProgress = 0;
         this.sendJSON({
             type: 'file-offer',
             id: ++this.outgoingId,
@@ -671,9 +696,24 @@ class FileTransfer {
             } catch (error) {
                 console.error('[WebRTC] failed to cancel expired offer', { peerId: this.peerId, error });
             }
+            this.onTransfer?.({ status: 'expired', name: file.name });
             void this.dequeueFile();
         }, 60_000);
         this.pending = { file, timer };
+        this.publishTransfer();
+    }
+
+    private publishTransfer(): void {
+        const file = this.pending?.file ?? this.chunker?.file;
+        if (!file) return;
+        this.onTransfer?.({
+            status: this.pending ? 'waiting' : 'sending',
+            name: file.name,
+            size: file.size,
+            progress: this.outgoingProgress,
+            // The last chunk can no longer be recalled while awaiting confirmation.
+            canCancel: !this.chunker?.isFileEnd,
+        });
     }
 
     private clearPending() {
@@ -688,6 +728,7 @@ class FileTransfer {
             (chunk) => this.sendRaw(chunk),
             (offset) => this.onPartitionEnd(offset),
         );
+        this.publishTransfer();
 
         await this.sendNextPartition();
     }
@@ -705,22 +746,23 @@ class FileTransfer {
     }
 
     private async sendNextPartition() {
-        if (!this.chunker || this.chunker.isFileEnd) {
+        const current = this.chunker;
+        if (!current || current.isFileEnd) {
             return;
         }
         try {
-            await this.chunker.nextPartition();
+            await current.nextPartition();
+            if (this.chunker === current && current.isFileEnd) this.publishTransfer();
         } catch (error) {
-            this.failSend(error);
+            if (this.chunker === current) this.failSend(current.file, error);
         }
     }
 
-    private failSend(error: unknown): void {
+    private failSend(file: File, error: unknown): void {
         console.error('[WebRTC] file send failed', { peerId: this.peerId, error });
         const hadActiveTransfer = this.chunker !== null;
         this.clearPending();
         this.chunker = null;
-        this.busy = false;
         if (hadActiveTransfer) {
             try {
                 this.sendJSON({ type: 'cancel', id: this.outgoingId });
@@ -728,6 +770,7 @@ class FileTransfer {
                 // Channel may already be closed; ignore best-effort cancel failure.
             }
         }
+        this.onTransfer?.({ status: 'failed', name: file.name });
         void this.dequeueFile();
     }
 
@@ -741,6 +784,13 @@ class FileTransfer {
 
     private onDownloadProgress(progress: number){
         this.onProgress?.(progress);
+    }
+
+    private onOutgoingProgress(progress: number) {
+        if (!Number.isFinite(progress) || progress <= this.outgoingProgress || progress > 1) return;
+        this.outgoingProgress = progress;
+        this.onDownloadProgress(progress);
+        this.publishTransfer();
     }
 
     private cancelIncoming() {
@@ -822,8 +872,8 @@ class FileTransfer {
     private async onTransferCompletedByPeer(){
         this.onDownloadProgress(1);
         this.chunker = null;
-        this.busy = false;
         this.onTransferCompleted?.();
+        if (this.filesQueue.length === 0) this.onTransfer?.(null);
         await this.dequeueFile();
     }
 
