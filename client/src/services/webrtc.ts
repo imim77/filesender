@@ -4,9 +4,9 @@ import type { IceServerInfo, SignalingConnection } from './signaling';
 type TransferMessage =
     | ({ type: 'file-offer'; id: number } & FileMeta)
     | { type: 'accept' | 'decline' | 'cancel' | 'file-received'; id: number }
-    | { type: 'partition'; offset: number }
-    | { type: 'partition-received'; offset: number }
-    | { type: 'progress'; progress: number };
+    | { type: 'partition'; id: number; offset: number }
+    | { type: 'partition-received'; id: number; offset: number }
+    | { type: 'progress'; id: number; progress: number };
 
 type RequestConsent = (file: FileMeta, signal: AbortSignal) => Promise<boolean>;
 
@@ -609,12 +609,15 @@ class FileTransfer {
                 await this.dequeueFile();
                 return;
             case 'partition':
-                this.onReceivedPartitionEnd(parsed.offset);
+                if (this.incoming?.id !== parsed.id) return;
+                this.onReceivedPartitionEnd(parsed.id, parsed.offset);
                 return;
             case 'partition-received':
+                if (parsed.id !== this.outgoingId || !this.chunker) return;
                 await this.sendNextPartition();
                 return;
             case 'progress':
+                if (parsed.id !== this.outgoingId || !this.chunker) return;
                 this.onDownloadProgress(parsed.progress);
                 return;
             case 'file-received':
@@ -690,12 +693,12 @@ class FileTransfer {
     }
 
     private onPartitionEnd(offset: number){
-        this.sendJSON({ type: 'partition', offset });
+        this.sendJSON({ type: 'partition', id: this.outgoingId, offset });
     }
 
-    private onReceivedPartitionEnd(offset: number){
+    private onReceivedPartitionEnd(id: number, offset: number){
         try {
-            this.sendJSON({ type: 'partition-received', offset });
+            this.sendJSON({ type: 'partition-received', id, offset });
         } catch (error) {
             console.error('[WebRTC] failed to send partition acknowledgement', { peerId: this.peerId, error });
         }
@@ -728,9 +731,9 @@ class FileTransfer {
         void this.dequeueFile();
     }
 
-    private sendProgress(progress: number){
+    private sendProgress(id: number, progress: number){
         try {
-            this.sendJSON({ type: 'progress', progress });
+            this.sendJSON({ type: 'progress', id, progress });
         } catch (error) {
             console.error('[WebRTC] failed to send transfer progress', { peerId: this.peerId, error });
         }
@@ -795,8 +798,8 @@ class FileTransfer {
     }
 
     private onChunkReceived(chunk: ArrayBuffer | Blob): void {
-        const digester = this.digester;
-        if (!digester) {
+        const { digester, incoming } = this;
+        if (!digester || !incoming) {
             console.warn('[WebRTC] received chunk without file header', { peerId: this.peerId });
             return;
         }
@@ -813,7 +816,7 @@ class FileTransfer {
         }
 
         this.lastProgress = progress;
-        this.sendProgress(progress);
+        this.sendProgress(incoming.id, progress);
     }
 
     private async onTransferCompletedByPeer(){
