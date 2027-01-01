@@ -136,7 +136,8 @@ export class Peer {
             sessionId: this.sessionId,
             peerId: this.peerId,
             isCaller: this.isCaller,
-            iceServers: this.iceServers,
+            // Without the username and credential, which would let others use the TURN server.
+            iceServers: this.iceServers.map(({ urls }) => urls),
         });
 
         this.pc.onicecandidate = (event) => {
