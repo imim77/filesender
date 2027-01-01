@@ -6,31 +6,31 @@
 
 :root {
   --radius: 0.5rem;
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.141 0.005 285.823);
+  --background: #f5f6f9;
+  --foreground: #1b1c21;
   --card: oklch(1 0 0);
   --card-foreground: oklch(0.141 0.005 285.823);
   --popover: oklch(1 0 0);
   --popover-foreground: oklch(0.141 0.005 285.823);
-  --primary: oklch(0.21 0.006 285.885);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.967 0.001 286.375);
+  --primary: #505461;
+  --primary-foreground: #fff;
+  --secondary: #f9fafc;
   --secondary-foreground: oklch(0.21 0.006 285.885);
-  --muted: oklch(0.967 0.001 286.375);
-  --muted-foreground: oklch(0.552 0.016 285.938);
+  --muted: #edeef3;
+  --muted-foreground: #6b6f7a;
   --accent: oklch(0.967 0.001 286.375);
   --accent-foreground: oklch(0.21 0.006 285.885);
   --destructive: oklch(0.577 0.245 27.325);
   --border: oklch(0.92 0.004 286.32);
   --input: oklch(0.92 0.004 286.32);
-  --ring: oklch(0.705 0.015 286.067);
+  --ring: #639fff;
   --chart-1: oklch(0.646 0.222 41.116);
   --chart-2: oklch(0.6 0.118 184.704);
   --chart-3: oklch(0.398 0.07 227.392);
   --chart-4: oklch(0.828 0.189 84.429);
   --chart-5: oklch(0.769 0.188 70.08);
-  --sidebar: oklch(0.985 0 0);
-  --sidebar-foreground: oklch(0.141 0.005 285.823);
+  --sidebar: #fcfcfc;
+  --sidebar-foreground: #5d6270;
   --sidebar-primary: oklch(0.21 0.006 285.885);
   --sidebar-primary-foreground: oklch(0.985 0 0);
   --sidebar-accent: oklch(0.967 0.001 286.375);
@@ -72,6 +72,28 @@
   --sidebar-border: oklch(1 0 0 / 10%);
   --sidebar-ring: oklch(0.552 0.016 285.938);
 }
+
+@theme {
+  --font-sans: "Helvetica Neue", "Geist Variable", Arial, sans-serif;
+  --font-geist: "Geist Variable", sans-serif;
+  --breakpoint-xs: 23.125rem;
+  --breakpoint-desktop: 49.375rem;
+  --breakpoint-wide: 65.625rem;
+  --container-compact: 31.875rem;
+  --container-roomy: 38.4375rem;
+  --spacing-gutter: 7px;
+  --radius-panel: 15px;
+  --text-caption: 0.875rem;
+  --text-body: 0.9375rem;
+  --tracking-caption: -0.012em;
+  --shadow-device: inset 0 1px 1px #ffffffcc, inset 0 -2px 3px #14213940, 0 1px 2px #16234238, 0 4px 8px -1px #1e2b4526;
+  --shadow-face: inset 0 1px 2px #fff8, inset 0 -3px 3px #08093955;
+  --shadow-gloss: inset 1px 1px 2px #ffffff88, inset 0 -1px 2px #ffffff35;
+  --background-image-gloss: linear-gradient(140deg, #fff6, transparent 40%, #0001 68%, #fff2);
+  --background-image-dots: radial-gradient(circle, #24242433 .72px, transparent 1.08px);
+}
+
+@custom-variant short (@media (width >= 49.375rem) and (height < 44.375rem));
 
 @theme inline {
   --radius-sm: calc(var(--radius) - 4px);
@@ -121,6 +143,9 @@
     @apply h-full;
   }
   body {
-    @apply bg-background text-foreground;
+    @apply bg-background text-foreground font-sans text-body leading-[normal] tracking-[-.016em] antialiased scheme-light;
+  }
+  :focus-visible {
+    @apply outline-3 outline-offset-3 outline-ring;
   }
 }
