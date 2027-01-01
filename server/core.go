@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -56,7 +57,10 @@ type Core struct {
 	register   chan registration
 	unregister chan *Client
 	sendToCh   chan Messeger
-	pongWait   time.Duration // a client that does not answer pings for this long is disconnected
+	stop       chan struct{}
+	stopped    bool           // used only by the run goroutine
+	writers    sync.WaitGroup // one for each client added to clients
+	pongWait   time.Duration  // a client that does not answer pings for this long is disconnected
 }
 
 func NewCore() *Core {
@@ -66,6 +70,7 @@ func NewCore() *Core {
 		register:   make(chan registration),
 		unregister: make(chan *Client),
 		sendToCh:   make(chan Messeger),
+		stop:       make(chan struct{}),
 		pongWait:   defaultPongWait,
 	}
 }
@@ -107,14 +112,45 @@ func (c *Core) run() {
 				}
 			}
 			c.mu.Unlock()
-
+		case <-c.stop:
+			c.stopped = true
+			c.mu.Lock()
+			for id, client := range c.clients {
+				client.closeGoingAway()
+				delete(c.clients, id)
+			}
+			c.mu.Unlock()
 		}
+	}
+}
+
+// shutdown closes every connection and waits until the clients are told, or until ctx ends.
+// Clients that connect later are closed as well. It can be called only once.
+func (c *Core) shutdown(ctx context.Context) error {
+	c.stop <- struct{}{}
+	done := make(chan struct{})
+	go func() {
+		c.writers.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
 // addClient queues HELLO before the client can receive anything else. The peers in HELLO and
 // the receivers of JOIN are the same clients, so none of them misses the other.
 func (c *Core) addClient(client *Client, iceServers []IceServerInfo) {
+	if c.stopped {
+		client.closeGoingAway()
+		go client.writePump()
+		return
+	}
+	c.writers.Go(client.writePump)
+
 	peers, _ := c.getPeers(client.info.Id)
 	// The channel is new and empty, so this does not block.
 	client.send <- HelloMessage{
