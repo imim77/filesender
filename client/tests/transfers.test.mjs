@@ -302,3 +302,58 @@ for (const stage of ['waiting', 'sending']) {
     assert.equal(closed, true);
   });
 }
+
+const settle = () => new Promise(resolve => setTimeout(resolve, 20));
+const bytesIn = messages => messages.reduce((total, message) => total + (message.byteLength ?? 0), 0);
+const contentOf = async messages =>
+  new Uint8Array(await new Blob(messages.filter(message => message.byteLength)).arrayBuffer());
+
+test('sending runs ahead of confirmations by a limited amount and continues as they arrive', async t => {
+  const { peer, sent, transfers, receive } = createPeer(t);
+  const content = Uint8Array.from({ length: 1_000_000 }, (_, i) => i % 251);
+  peer.sendFiles([new File([content], 'large')]);
+  await settle();
+  assert.equal(bytesIn(sent), 0);
+  receive({ type: 'accept', id: 1 });
+  await settle();
+  assert.equal(bytesIn(sent), 256_000);
+
+  for (let i = 0; i < sent.length; i++) {
+    if (sent[i].type !== 'partition') continue;
+    receive({ type: 'partition-received', id: 1, offset: sent[i].offset });
+    await settle();
+  }
+  assert.deepEqual(await contentOf(sent), content);
+  receive({ type: 'file-received', id: 1 });
+  assert.equal(transfers.at(-1), null);
+});
+
+test('canceling while running ahead stops the file and lets the next one send in full', async t => {
+  const { peer, sent, receive } = createPeer(t);
+  peer.sendFiles([new File([new Uint8Array(1_000_000)], 'first')]);
+  receive({ type: 'accept', id: 1 });
+  await settle();
+  peer.cancelSend();
+  sent.length = 0;
+
+  const content = new Uint8Array(200_000).fill(7);
+  peer.sendFiles([new File([content], 'second')]);
+  receive({ type: 'accept', id: 2 });
+  receive({ type: 'partition-received', id: 1, offset: 64_000 });
+  await settle();
+  assert.deepEqual(await contentOf(sent), content);
+});
+
+test('time spent waiting for consent does not count as connection delay', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const { peer, receive } = createPeer(t);
+  peer.sendFiles([new File([new Uint8Array(1_000_000)], 'large')]);
+  now = 50_000;
+  receive({ type: 'accept', id: 1 });
+  await settle();
+  now += 10;
+  receive({ type: 'partition-received', id: 1, offset: 64_000 });
+  assert.equal(peer.fileTransfer.shortestDelay, 10);
+  assert.equal(peer.fileTransfer.bytesPerMs, 6_400);
+});

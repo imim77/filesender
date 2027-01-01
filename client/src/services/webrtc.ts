@@ -20,6 +20,14 @@ type RequestConsent = (file: FileMeta, signal: AbortSignal) => Promise<boolean>;
 const DETACHED_IDLE_TIMEOUT_MS = 10_000;
 const DETACHED_ACTIVE_TIMEOUT_MS = 120_000;
 
+// Bytes that may be sent before the receiver confirms them. Too few leave the connection
+// idle between confirmations; too many overflow router buffers, and WebRTC recovers slowly.
+const INITIAL_WINDOW = 256_000;
+const MIN_WINDOW = 128_000;
+const MAX_WINDOW = 4_000_000;
+// Measured: 1.25 keeps the connection busy, while 1.5 can already overload a slow, unstable one.
+const WINDOW_GAIN = 1.25;
+
 export class Peer {
     pc: RTCPeerConnection | null = null;
     dc: RTCDataChannel | null = null;
@@ -556,6 +564,11 @@ class FileTransfer {
     private busy = false;
     private chunker: FileChunker | null = null;
     private outgoingProgress = 0;
+    private window = INITIAL_WINDOW;
+    private bytesConfirmed = 0;
+    private shortestDelay = Infinity;
+    private bytesPerMs = 0;
+    private readonly unconfirmed = new Map<number, { sentAt: number; confirmedBefore: number }>();
     private digester: FileDigester | null = null;
     private lastProgress = 0;
 
@@ -663,7 +676,8 @@ class FileTransfer {
                 return;
             case 'partition-received':
                 if (parsed.id !== this.outgoingId || !this.chunker) return;
-                await this.sendNextPartition();
+                this.confirmPartition(parsed.offset);
+                await this.sendPartitions();
                 return;
             case 'progress':
                 if (parsed.id !== this.outgoingId || !this.chunker) return;
@@ -751,6 +765,8 @@ class FileTransfer {
 
     private async startSending(file: File) {
         this.clearPending();
+        this.bytesConfirmed = 0;
+        this.unconfirmed.clear();
         this.chunker = new FileChunker(
             file,
             (chunk) => this.sendRaw(chunk),
@@ -758,10 +774,11 @@ class FileTransfer {
         );
         this.publishTransfer();
 
-        await this.sendNextPartition();
+        await this.sendPartitions();
     }
 
     private onPartitionEnd(offset: number){
+        this.unconfirmed.set(offset, { sentAt: performance.now(), confirmedBefore: this.bytesConfirmed });
         this.sendJSON({ type: 'partition', id: this.outgoingId, offset });
     }
 
@@ -773,17 +790,37 @@ class FileTransfer {
         }
     }
 
-    private async sendNextPartition() {
+    private async sendPartitions() {
         const current = this.chunker;
-        if (!current || current.isFileEnd) {
+        if (!current || current.isFileEnd || current.isReading) {
             return;
         }
         try {
-            await current.nextPartition();
+            // A confirmation can restart sending before this loop resumes, so check isReading again.
+            while (
+                this.chunker === current && !current.isFileEnd && !current.isReading
+                && current.bytesProcessed - this.bytesConfirmed < this.window
+            ) {
+                await current.nextPartition();
+            }
             if (this.chunker === current && current.isFileEnd) this.publishTransfer();
         } catch (error) {
             if (this.chunker === current) this.failSend(current.file, error);
         }
+    }
+
+    // Sizes the window from the measured speed and the shortest round trip seen on this connection.
+    private confirmPartition(offset: number): void {
+        const partition = this.unconfirmed.get(offset);
+        if (!partition) return;
+        this.unconfirmed.delete(offset);
+        this.bytesConfirmed = offset;
+
+        const delay = Math.max(1, performance.now() - partition.sentAt);
+        this.shortestDelay = Math.min(this.shortestDelay, delay);
+        this.bytesPerMs = Math.max(this.bytesPerMs * 0.98, (offset - partition.confirmedBefore) / delay);
+        const window = WINDOW_GAIN * this.bytesPerMs * this.shortestDelay;
+        this.window = Math.min(MAX_WINDOW, Math.max(MIN_WINDOW, window));
     }
 
     private failSend(file: File, error: unknown): void {

@@ -1,5 +1,5 @@
 const DEFAULT_CHUNK_SIZE_BYTES = 64_000;
-const DEFAULT_MAX_PARTITION_SIZE_BYTES = 1_000_000;
+const DEFAULT_MAX_PARTITION_SIZE_BYTES = 64_000;
 
 export class FileChunker {
     private readonly chunkSize: number;
@@ -40,6 +40,10 @@ export class FileChunker {
 
     get bytesProcessed(): number {
         return this.offset;
+    }
+
+    get isReading(): boolean {
+        return this.inProgress;
     }
 
     cancel(): void {
