@@ -19,8 +19,6 @@ const (
 	writeWait  = 10 * time.Second
 )
 
-var upgarder = websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-
 type ErrorMessage struct {
 	Type string `json:"type"`
 	Code int    `json:"code"`
@@ -110,13 +108,13 @@ func (c *Client) writePump() {
 	}
 }
 
-func serveWs(core *Core, w http.ResponseWriter, r *http.Request) {
+func serveWs(core *Core, upgrader *websocket.Upgrader, w http.ResponseWriter, r *http.Request) {
 	if err := godotenv.Load(); err != nil {
 		slog.Error("error loading .env file", "error", err)
 	}
-	conn, err := upgarder.Upgrade(w, r, nil)
+	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		slog.Error("error upgrading a connection", "error", err)
+		slog.Error("error upgrading a connection", "error", err, "origin", r.Header.Get("Origin"))
 		return
 	}
 	client := newClient(conn, core)

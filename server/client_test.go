@@ -33,7 +33,7 @@ func startTestServer(t *testing.T) string {
 	core := NewCore()
 	go core.run()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		serveWs(core, w, r)
+		serveWs(core, &websocket.Upgrader{}, w, r)
 	}))
 	t.Cleanup(srv.Close)
 	return "ws" + strings.TrimPrefix(srv.URL, "http")
