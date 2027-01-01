@@ -109,8 +109,6 @@ func (c *Core) run() {
 			if client, ok := c.clients[id]; ok {
 				select {
 				case client.send <- msg:
-					fmt.Println(msg)
-					fmt.Printf("sending direct message: %s", msg)
 				default:
 					close(client.send)
 					delete(c.clients, id)
