@@ -8,10 +8,14 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 )
 
@@ -153,6 +157,32 @@ func TestLogsContainNoSDPOrCandidates(t *testing.T) {
 	}
 }
 
+func TestICEServersAreReadOnlyAtStartup(t *testing.T) {
+	const initial = "turn:initial.example.com"
+	server := startServerProcess(t, freeAddr(t), `EXTERNAL_ICE_SERVERS_JSON=[{"urls":["`+initial+`"],"username":"u","credential":"c"}]`)
+	server.waitUntilReady(t)
+	// Reading this file, or a missing one, would log an error.
+	env := filepath.Join(server.cmd.Dir, ".env")
+	if err := os.WriteFile(env, []byte("not a valid line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 3 {
+		_, hello := dial(t, server.url)
+		if got := hello.IceServers; len(got) != 1 || !slices.Equal(got[0].URLs, []string{initial}) || got[0].Username != "u" || got[0].Credential != "c" {
+			t.Errorf("ICE servers in HELLO = %+v, want the ones set at startup", got)
+		}
+	}
+
+	if err := server.cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	server.wait(t)
+	if output := server.output.String(); strings.Contains(output, ".env") {
+		t.Errorf("the server read .env again:\n%s", output)
+	}
+}
+
 func TestServerExitsWhenPortIsTaken(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -169,15 +199,90 @@ func TestServerExitsWhenPortIsTaken(t *testing.T) {
 	}
 }
 
-func TestServerShutsDownOnInterrupt(t *testing.T) {
-	server := startServerProcess(t, freeAddr(t))
-	server.waitUntilReady(t)
-	dial(t, server.url) // an open connection must not block the shutdown
+func TestServerShutsDownOnSignal(t *testing.T) {
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
+		t.Run(sig.String(), func(t *testing.T) {
+			server := startServerProcess(t, freeAddr(t))
+			server.waitUntilReady(t)
+			conns := make([]*websocket.Conn, 20)
+			for i := range conns {
+				conns[i], _ = dial(t, server.url)
+			}
 
-	if err := server.cmd.Process.Signal(os.Interrupt); err != nil {
+			start := time.Now()
+			if err := server.cmd.Process.Signal(sig); err != nil {
+				t.Fatal(err)
+			}
+			for i, conn := range conns {
+				if err := readCloseError(t, conn); !websocket.IsCloseError(err, websocket.CloseGoingAway) {
+					t.Errorf("client %d: connection ended with %v, want code 1001", i, err)
+				}
+			}
+			if code := server.wait(t); code != 0 {
+				t.Errorf("exit code = %d, want 0:\n%s", code, server.output)
+			}
+			if elapsed := time.Since(start); elapsed > 5*time.Second {
+				t.Errorf("shutdown took %v", elapsed)
+			}
+		})
+	}
+}
+
+// readCloseError reads until the connection ends and returns the reason.
+func readCloseError(t *testing.T, conn *websocket.Conn) error {
+	t.Helper()
+	conn.SetReadDeadline(time.Now().Add(testTimeout))
+	for {
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return err
+		}
+	}
+}
+
+func TestShutdownClosesLateClients(t *testing.T) {
+	core := NewCore()
+	url := serveCore(t, core)
+	dial(t, url)
+	if err := core.shutdown(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if code := server.wait(t); code != 0 {
-		t.Errorf("exit code = %d, want 0:\n%s", code, server.output)
+
+	// The upgrade can finish after the other connections were closed.
+	conn, _, err := websocket.DefaultDialer.Dial(url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := readCloseError(t, conn); !websocket.IsCloseError(err, websocket.CloseGoingAway) {
+		t.Errorf("connection ended with %v, want code 1001", err)
+	}
+}
+
+func TestShutdownDoesNotWaitForStuckClients(t *testing.T) {
+	core := NewCore()
+	url := serveCore(t, core)
+	dial(t, url) // never reads again
+
+	// Fill the connection until the server cannot write to it any more.
+	sender, _ := dial(t, url)
+	info := ClientInfoWithoutId{Alias: strings.Repeat("a", 60<<10)}
+	go func() {
+		for sender.WriteJSON(WsClientMessage{Type: "UPDATE", Info: &info}) == nil {
+		}
+	}()
+	// The sender does not read either. Both are dropped once their queues are full.
+	for deadline := time.Now().Add(testTimeout); ; time.Sleep(10 * time.Millisecond) {
+		if peers, _ := core.getPeers(uuid.Nil); len(peers) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the stuck clients were not dropped")
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	if err := core.shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("shutdown = %v, want it to stop at the deadline", err)
 	}
 }

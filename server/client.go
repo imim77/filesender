@@ -6,12 +6,10 @@ import (
 	"log"
 	"log/slog"
 	"net/http"
-	"os"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
-	"github.com/joho/godotenv"
 )
 
 const (
@@ -42,6 +40,8 @@ type Client struct {
 	core *Core
 	conn *websocket.Conn
 	send chan any
+	// closeMessage is sent when send is closed, and is set only before that.
+	closeMessage []byte
 	// info is changed only through Core.updateInfo, on the readPump goroutine.
 	// Every other goroutine must hold core.mu to read it.
 	info ClientInfo
@@ -49,6 +49,13 @@ type Client struct {
 
 func newClient(connection *websocket.Conn, core *Core) *Client {
 	return &Client{core: core, conn: connection, send: make(chan any, 256)}
+}
+
+// closeGoingAway ends the connection with code 1001, which tells the client to reconnect.
+// Only Core can call it.
+func (c *Client) closeGoingAway() {
+	c.closeMessage = websocket.FormatCloseMessage(websocket.CloseGoingAway, "")
+	close(c.send)
 }
 
 func (c *Client) readPump() {
@@ -87,6 +94,9 @@ func (c *Client) readPump() {
 			if msg.Target != "" {
 				c.core.sendTo(msg.Target, msg, c)
 			}
+		case "LEAVE":
+			// A proxy can report a closed connection many seconds late. Core closes this one.
+			return
 		}
 	}
 }
@@ -100,11 +110,11 @@ func (c *Client) writePump() {
 	for {
 		select {
 		case message, ok := <-c.send:
+			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if !ok {
-				c.conn.WriteMessage(websocket.CloseMessage, []byte{})
+				c.conn.WriteMessage(websocket.CloseMessage, c.closeMessage)
 				return
 			}
-			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := c.conn.WriteJSON(message); err != nil {
 				return
 			}
@@ -118,10 +128,7 @@ func (c *Client) writePump() {
 	}
 }
 
-func serveWs(core *Core, upgrader *websocket.Upgrader, w http.ResponseWriter, r *http.Request) {
-	if err := godotenv.Load(); err != nil {
-		slog.Error("error loading .env file", "error", err)
-	}
+func serveWs(core *Core, upgrader *websocket.Upgrader, iceServers []IceServerInfo, w http.ResponseWriter, r *http.Request) {
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		slog.Error("error upgrading a connection", "error", err, "origin", r.Header.Get("Origin"))
@@ -129,23 +136,6 @@ func serveWs(core *Core, upgrader *websocket.Upgrader, w http.ResponseWriter, r 
 	}
 	client := newClient(conn, core)
 	client.info.Id = uuid.New()
-	externalIceServers, err := parseExternalIceServers(os.Getenv("EXTERNAL_ICE_SERVERS_JSON"))
-	if err != nil {
-		slog.Error("invalid EXTERNAL_ICE_SERVERS_JSON", "error", err)
-		externalIceServers = nil
-	}
-
-	client.core.register <- client
-	peers, _ := core.getPeers(client.info.Id)
-	client.send <- HelloMessage{
-		Type:       "HELLO",
-		Client:     client.info,
-		Peers:      peers,
-		IceServers: externalIceServers,
-	}
-	client.core.broadcast <- JoinMessage{Type: "JOIN", Peer: client.info}
-
-	go client.writePump()
+	client.core.register <- registration{client: client, iceServers: iceServers}
 	go client.readPump()
-
 }

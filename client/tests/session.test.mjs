@@ -1,5 +1,6 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+import { inspect } from 'node:util';
 import { createServer } from 'vite';
 
 const vite = await createServer({
@@ -7,6 +8,7 @@ const vite = await createServer({
   optimizeDeps: { noDiscovery: true },
 });
 after(() => vite.close());
+globalThis.window = new EventTarget();
 const { WebRTCController } = await vite.ssrLoadModule('/src/services/webrtccontroller.ts');
 const { Peer } = await vite.ssrLoadModule('/src/services/webrtc.ts');
 
@@ -243,4 +245,30 @@ test('connectToPeer preserves active in-progress connections on duplicate HELLO 
   assert.equal(secondPeer.pc, null);
   assert.ok(thirdPeer);
   assert.notEqual(thirdPeer, secondPeer);
+});
+
+test('TURN credentials reach the peer connection but never the console', async t => {
+  const configs = [];
+  const { FakeRTCPeerConnection } = mockGlobals(t);
+  globalThis.RTCPeerConnection = class extends FakeRTCPeerConnection {
+    constructor(config) { super(); configs.push(config); }
+  };
+  const logged = [];
+  for (const method of ['log', 'info', 'warn', 'error', 'debug']) {
+    t.mock.method(console, method, (...args) => logged.push(inspect(args, { depth: null })));
+  }
+  const iceServers = [{ urls: ['turn:turn.example.com:3478'], username: 'turn-user', credential: 'turn-secret' }];
+  const controller = new WebRTCController('a', 'browser');
+  t.after(() => controller.destroy());
+  const receive = message => controller.signaling.socket.onmessage({ data: JSON.stringify(message) });
+
+  // One connection is started by this side and one by the other.
+  receive({ type: 'HELLO', client: { id: 'b' }, peers: [{ id: 'c' }], iceServers });
+  receive({ type: 'OFFER', peer: { id: 'a' }, sessionId: 'session', sdp: 'offer-sdp' });
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.deepEqual(configs, [{ iceServers }, { iceServers }]);
+  const output = logged.join('\n');
+  assert.match(output, /turn:turn\.example\.com/);
+  assert.doesNotMatch(output, /turn-user|turn-secret/);
 });

@@ -8,14 +8,14 @@ export class SignalingConnection {
     _isDestroyed = false;
     _onOpen?: () => void;
     _onMessage?: (msg: WsServerMessage) => void;
-    _onClose?: (e: CloseEvent) => void;
+    _onClose?: () => void;
     _onError?: (err: unknown) => void;
 
     constructor(opts: {
         info?: ClientInfoWithoutId;
         onOpen?: () => void;
         onMessage?: (msg: WsServerMessage) => void;
-        onClose?: (ev: CloseEvent) => void;
+        onClose?: () => void;
         onError?: (err: unknown) => void;
     }) {
         this.info = opts.info ?? null; 
@@ -25,6 +25,8 @@ export class SignalingConnection {
         this._onClose = opts.onClose;
         this._onError = opts.onError;
 
+        window.addEventListener('pagehide', this._handlePageHide);
+        window.addEventListener('pageshow', this._handlePageShow);
         this._connect();
     }
 
@@ -40,16 +42,34 @@ export class SignalingConnection {
 
     destroy(): void {
         this._isDestroyed = true;
-        this._clearReconnectTimer();
+        window.removeEventListener('pagehide', this._handlePageHide);
+        window.removeEventListener('pageshow', this._handlePageShow);
+        this._leave();
+    }
 
-        if (this.socket) {
-            this.socket.onopen = null;
-            this.socket.onmessage = null;
-            this.socket.onerror = null;
-            this.socket.onclose = null;
-            this.socket.close();
-            this.socket = null;
-        }
+    private _handlePageHide = () => {
+        this._leave();
+        this._onClose?.();
+    };
+
+    // The browser can restore a page from its cache in the state that pagehide left it in.
+    private _handlePageShow = (event: PageTransitionEvent) => {
+        if (event.persisted) this._connect();
+    };
+
+    // The hosting proxy can report a closed connection to the server many seconds late,
+    // so LEAVE asks the server to remove this device at once.
+    private _leave(): void {
+        this._clearReconnectTimer();
+        if (!this.socket) return;
+
+        this.socket.onopen = null;
+        this.socket.onmessage = null;
+        this.socket.onerror = null;
+        this.socket.onclose = null;
+        this.send({ type: 'LEAVE' });
+        this.socket.close();
+        this.socket = null;
     }
 
     private _connect(){
@@ -90,16 +110,16 @@ export class SignalingConnection {
             this._onError?.(error);
         };
 
-        ws.onclose = (event) => {
-            this._handleClose(event);
+        ws.onclose = () => {
+            this._handleClose();
         };
 
         this.socket = ws;
     }
 
-    private _handleClose(event: CloseEvent){
+    private _handleClose(){
         this.socket = null;
-        this._onClose?.(event);
+        this._onClose?.();
 
         if (this._isDestroyed) return;
 
@@ -151,7 +171,8 @@ export type WsClientMessage =
     | { type: 'OFFER'; sessionId: string; target: string; sdp: string }
     | { type: 'ANSWER'; sessionId: string; target: string; sdp: string }
     | { type: 'CANDIDATE'; sessionId: string; target: string; candidate: RTCIceCandidateInit | null }
-    | { type: 'UPDATE'; info: ClientInfoWithoutId };
+    | { type: 'UPDATE'; info: ClientInfoWithoutId }
+    | { type: 'LEAVE' };
 
 export type WsServerMessage =
     | { type: 'HELLO'; client: ClientInfo; peers: ClientInfo[]; iceServers?: IceServerInfo[] }

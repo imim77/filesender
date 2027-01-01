@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -43,23 +44,33 @@ type WsServerCandidateMessage struct {
 	Candidate json.RawMessage `json:"candidate"`
 }
 
+type registration struct {
+	client     *Client
+	iceServers []IceServerInfo
+}
+
+// Core owns the connected clients. Only its run goroutine sends on or closes Client.send.
 type Core struct {
 	clients    map[uuid.UUID]*Client
 	mu         sync.RWMutex
 	broadcast  chan any
-	register   chan *Client
+	register   chan registration
 	unregister chan *Client
 	sendToCh   chan Messeger
-	pongWait   time.Duration // a client that does not answer pings for this long is disconnected
+	stop       chan struct{}
+	stopped    bool           // used only by the run goroutine
+	writers    sync.WaitGroup // one for each client added to clients
+	pongWait   time.Duration  // a client that does not answer pings for this long is disconnected
 }
 
 func NewCore() *Core {
 	return &Core{
 		clients:    make(map[uuid.UUID]*Client),
 		broadcast:  make(chan any),
-		register:   make(chan *Client),
+		register:   make(chan registration),
 		unregister: make(chan *Client),
 		sendToCh:   make(chan Messeger),
+		stop:       make(chan struct{}),
 		pongWait:   defaultPongWait,
 	}
 }
@@ -67,10 +78,8 @@ func NewCore() *Core {
 func (c *Core) run() {
 	for {
 		select {
-		case client := <-c.register:
-			c.mu.Lock()
-			c.clients[client.info.Id] = client
-			c.mu.Unlock()
+		case r := <-c.register:
+			c.addClient(r.client, r.iceServers)
 		case client := <-c.unregister:
 			c.mu.Lock()
 			if _, ok := c.clients[client.info.Id]; ok {
@@ -80,30 +89,15 @@ func (c *Core) run() {
 					fmt.Printf("Delete client %v from the map\n", client.conn.RemoteAddr())
 				}
 
-				leftMessage := LeftMessage{
+				c.sendToAll(LeftMessage{
 					Type:   "LEFT",
 					PeerID: client.info.Id,
-				}
-				for _, peer := range c.clients {
-					select {
-					case peer.send <- leftMessage:
-					default:
-						close(peer.send)
-						delete(c.clients, peer.info.Id)
-					}
-				}
+				})
 			}
 			c.mu.Unlock()
 		case message := <-c.broadcast:
 			c.mu.Lock()
-			for _, client := range c.clients {
-				select {
-				case client.send <- message:
-				default:
-					close(client.send)
-					delete(c.clients, client.info.Id)
-				}
-			}
+			c.sendToAll(message)
 			c.mu.Unlock()
 		case dm := <-c.sendToCh:
 			id := dm.getId()
@@ -118,7 +112,68 @@ func (c *Core) run() {
 				}
 			}
 			c.mu.Unlock()
+		case <-c.stop:
+			c.stopped = true
+			c.mu.Lock()
+			for id, client := range c.clients {
+				client.closeGoingAway()
+				delete(c.clients, id)
+			}
+			c.mu.Unlock()
+		}
+	}
+}
 
+// shutdown closes every connection and waits until the clients are told, or until ctx ends.
+// Clients that connect later are closed as well. It can be called only once.
+func (c *Core) shutdown(ctx context.Context) error {
+	c.stop <- struct{}{}
+	done := make(chan struct{})
+	go func() {
+		c.writers.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// addClient queues HELLO before the client can receive anything else. The peers in HELLO and
+// the receivers of JOIN are the same clients, so none of them misses the other.
+func (c *Core) addClient(client *Client, iceServers []IceServerInfo) {
+	if c.stopped {
+		client.closeGoingAway()
+		go client.writePump()
+		return
+	}
+	c.writers.Go(client.writePump)
+
+	peers, _ := c.getPeers(client.info.Id)
+	// The channel is new and empty, so this does not block.
+	client.send <- HelloMessage{
+		Type:       "HELLO",
+		Client:     client.info,
+		Peers:      peers,
+		IceServers: iceServers,
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.clients[client.info.Id] = client
+	c.sendToAll(JoinMessage{Type: "JOIN", Peer: client.info})
+}
+
+// sendToAll disconnects clients that are too slow to receive the message. c.mu must be locked.
+func (c *Core) sendToAll(message any) {
+	for id, client := range c.clients {
+		select {
+		case client.send <- message:
+		default:
+			close(client.send)
+			delete(c.clients, id)
 		}
 	}
 }

@@ -435,39 +435,41 @@ test('late acknowledgement and progress from a previous transfer do not affect t
   const receive = message => channel.onmessage({ data: JSON.stringify(message) });
   const settle = async () => { for (let i = 0; i < 100; i += 1) await tick(); };
   const waitFor = async predicate => {
-    for (let i = 0; i < 1000 && !sent.some(predicate); i += 1) await tick();
-    assert.ok(sent.some(predicate));
+    for (let i = 0; i < 2000 && !predicate(); i += 1) await tick();
+    assert.ok(predicate());
   };
-  const partitions = id => sent.filter(message => message.type === 'partition' && message.id === id).length;
-
-  const confirmWindow = id => {
-    for (const offset of [64_000, 128_000, 192_000, 256_000]) receive({ type: 'partition-received', id, offset });
+  const offsets = id => sent.filter(message => message.type === 'partition' && message.id === id).map(({ offset }) => offset);
+  // The window depends on measured time, so wait until it is full instead of for a fixed amount.
+  const windowFull = async id => {
+    const { fileTransfer } = peer;
+    await waitFor(() => offsets(id).at(-1) >= fileTransfer.window && !fileTransfer.chunker.isReading);
+    return offsets(id);
   };
 
   const content = new Uint8Array(3_000_000);
   peer.sendFiles([new File([content], 'old'), new File([content], 'new')]);
   receive({ type: 'accept', id: 1 });
-  await waitFor(message => message.type === 'partition' && message.id === 1 && message.offset === 256_000);
+  const oldOffsets = await windowFull(1);
 
   // The first transfer ends early, while its acknowledgements can still be in flight.
   failNextSend = true;
-  confirmWindow(1);
-  await waitFor(message => message.type === 'file-offer' && message.id === 2);
+  for (const offset of oldOffsets) receive({ type: 'partition-received', id: 1, offset });
+  await waitFor(() => sent.some(message => message.type === 'file-offer' && message.id === 2));
   receive({ type: 'progress', id: 1, progress: 0.4 });
   receive({ type: 'accept', id: 2 });
-  await waitFor(message => message.type === 'partition' && message.id === 2 && message.offset === 256_000);
+  const newOffsets = await windowFull(2);
 
+  // These offsets are unconfirmed in the second transfer, so only the id tells them apart.
   const sentBefore = sent.length;
-  confirmWindow(1);
+  for (const offset of newOffsets) receive({ type: 'partition-received', id: 1, offset });
   receive({ type: 'progress', id: 1, progress: 0.5 });
   await settle();
   assert.equal(sent.length, sentBefore);
   assert.deepEqual(progress, []);
 
-  confirmWindow(2);
+  for (const offset of newOffsets) receive({ type: 'partition-received', id: 2, offset });
   receive({ type: 'progress', id: 2, progress: 0.25 });
-  await settle();
-  assert.ok(partitions(2) > 4);
+  await waitFor(() => offsets(2).length > newOffsets.length);
   assert.deepEqual(progress, [0.25]);
 });
 
