@@ -2,6 +2,7 @@ import { useRef } from 'react';
 import { clsx } from 'clsx';
 import type { ClientInfo } from '../services/signaling';
 import type { OutgoingTransfer } from '../services/webrtc';
+import { formatAmount } from '../lib/fileSize';
 import { deviceLabel } from '../utilis/uaNames';
 import DeviceIcon from './DeviceIcon';
 
@@ -12,14 +13,6 @@ type DeviceCardProps = {
   onSendFiles: (peerId: string, files: FileList) => void;
   onCancel: (peerId: string) => void;
 };
-
-function formatAmount(size: number, progress: number) {
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const index = Math.min(units.length - 1, Math.floor(Math.log10(Math.max(1, size)) / 3));
-  const total = size / 1000 ** index;
-  const format = (n: number) => Number(n.toFixed(index ? 1 : 0));
-  return `${format(total * progress)} / ${format(total)} ${units[index]}`;
-}
 
 export default function DeviceCard({ peer, ready, transfer, onSendFiles, onCancel }: DeviceCardProps) {
   const inputRef = useRef<HTMLInputElement>(null);
