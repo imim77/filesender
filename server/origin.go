@@ -48,15 +48,23 @@ func normalizeOrigin(raw string) (string, error) {
 	default:
 		return "", errors.New("must start with http:// or https://")
 	}
-	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+	if strings.HasSuffix(u.Host, ":") {
 		return "", errors.New("invalid port")
 	}
-	if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		return "", errors.New("invalid port")
+	}
+	port = strconv.FormatUint(n, 10)
+	if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") {
 		return "", errors.New("must contain only the scheme, host and port")
 	}
 
 	host := strings.ToLower(u.Hostname())
 	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.Zone() != "" {
+			return "", errors.New("invalid host")
+		}
 		host = addr.String()
 	} else if host == "" || strings.ContainsFunc(host, isInvalidHostRune) {
 		// Browsers send international names as punycode, and wildcards are not supported.
@@ -73,10 +81,17 @@ func isInvalidHostRune(r rune) bool {
 func checkOrigin(allowed []string) func(*http.Request) bool {
 	return func(r *http.Request) bool {
 		// Only browsers send Origin, and only they need this protection.
-		if len(allowed) == 0 || len(r.Header.Values("Origin")) == 0 {
+		if len(allowed) == 0 {
 			return true
 		}
-		origin, err := normalizeOrigin(r.Header.Get("Origin"))
+		origins := r.Header.Values("Origin")
+		if len(origins) == 0 {
+			return true
+		}
+		if len(origins) != 1 {
+			return false
+		}
+		origin, err := normalizeOrigin(origins[0])
 		return err == nil && slices.Contains(allowed, origin)
 	}
 }

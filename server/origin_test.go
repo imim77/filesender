@@ -18,8 +18,9 @@ func TestParseAllowedOrigins(t *testing.T) {
 		"https://Example.com/, http://localhost:5173,https://preview.example.com:8443": {
 			"https://example.com:443", "http://localhost:5173", "https://preview.example.com:8443",
 		},
-		"http://127.0.0.1:4173": {"http://127.0.0.1:4173"},
-		"http://[0:0::1]:5173":  {"http://[::1]:5173"},
+		"http://127.0.0.1:4173":    {"http://127.0.0.1:4173"},
+		"http://[0:0::1]:5173":     {"http://[::1]:5173"},
+		"https://example.com:0443": {"https://example.com:443"},
 	}
 	for raw, want := range valid {
 		got, err := parseAllowedOrigins(raw)
@@ -42,8 +43,13 @@ func TestParseAllowedOrigins(t *testing.T) {
 		"https://:443",
 		"https://example.com/app",
 		"https://example.com?a=b",
+		"https://example.com?",
 		"https://example.com#a",
+		"https://example.com#",
 		"https://user:secret@example.com",
+		"https://example.com:",
+		"https://[::1]:",
+		"http://[::1%25eth0]:5173",
 		"https://example.com:0",
 		"https://example.com:65536",
 		"https://example.com https://other.example.com",
@@ -54,6 +60,19 @@ func TestParseAllowedOrigins(t *testing.T) {
 			t.Errorf("parseAllowedOrigins(%q) = %q, want an error", raw, got)
 		} else if strings.Contains(err.Error(), "secret") {
 			t.Errorf("error contains credentials: %v", err)
+		}
+	}
+}
+
+func TestCheckOriginRejectsMultipleOriginHeaders(t *testing.T) {
+	check := checkOrigin([]string{"https://example.com:443"})
+	for _, headers := range [][]string{
+		{"https://example.com", "https://evil.example"},
+		{"https://example.com", "https://example.com"},
+	} {
+		req := &http.Request{Header: http.Header{"Origin": headers}}
+		if check(req) {
+			t.Errorf("checkOrigin accepted multiple Origin headers %q", headers)
 		}
 	}
 }
