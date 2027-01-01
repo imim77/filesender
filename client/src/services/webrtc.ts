@@ -3,7 +3,7 @@ import type { IceServerInfo, SignalingConnection } from './signaling';
 
 type TransferMessage =
     | ({ type: 'file-offer'; id: number } & FileMeta)
-    | { type: 'accept' | 'decline' | 'cancel' | 'file-received'; id: number }
+    | { type: 'accept' | 'decline' | 'cancel' | 'file-received' | 'receive-failed'; id: number }
     | { type: 'partition'; id: number; offset: number }
     | { type: 'partition-received'; id: number; offset: number }
     | { type: 'progress'; id: number; progress: number };
@@ -687,6 +687,17 @@ class FileTransfer {
                 if (parsed.id !== this.outgoingId || !this.chunker?.isFileEnd) return;
                 await this.onTransferCompletedByPeer();
                 return;
+            case 'receive-failed': {
+                const file = this.pending?.file ?? this.chunker?.file;
+                if (parsed.id !== this.outgoingId || !file) return;
+                console.error('[WebRTC] peer failed to receive file', { peerId: this.peerId, id: parsed.id });
+                this.clearPending();
+                this.chunker?.cancel();
+                this.chunker = null;
+                this.onTransfer?.({ status: 'failed', name: file.name });
+                await this.dequeueFile();
+                return;
+            }
             default:
                 return;
         }
@@ -901,7 +912,10 @@ class FileTransfer {
             // This acknowledges browser receipt only. Saving is a separate user action.
             this.sendJSON({ type: 'file-received', id });
         } catch (error) {
-            if (!controller.signal.aborted) console.error('[WebRTC] receive failed', error);
+            if (!controller.signal.aborted) {
+                console.error('[WebRTC] receive failed', error);
+                this.reportReceiveFailure(id);
+            }
         } finally {
             if (this.incoming?.controller === controller) {
                 this.digester?.abort();
@@ -909,6 +923,15 @@ class FileTransfer {
                 this.incoming = undefined;
                 this.onStateChange?.();
             }
+        }
+    }
+
+    // Not 'cancel': both sides count ids from 1, so that could stop the opposite transfer.
+    private reportReceiveFailure(id: number): void {
+        try {
+            this.sendJSON({ type: 'receive-failed', id });
+        } catch (error) {
+            console.error('[WebRTC] failed to report receive failure', { peerId: this.peerId, error });
         }
     }
 
