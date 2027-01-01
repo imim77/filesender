@@ -1,7 +1,21 @@
 import { Laptop, Smartphone } from 'lucide-react';
+import type { ConnectionStatus } from '../services/webrtccontroller';
 import { deviceLabel } from '../utilis/uaNames';
 
-export default function Sidebar({ alias, device }: { alias: string; device: string }) {
+type SidebarProps = {
+  alias: string;
+  device: string;
+  connectionStatus: ConnectionStatus;
+};
+
+const serverStatus = {
+  connecting: { label: 'Connecting to server…', color: 'bg-amber-500' },
+  connected: { label: 'Connected to server', color: 'bg-[#088050]' },
+  disconnected: { label: 'Disconnected from server', color: 'bg-destructive' },
+};
+
+export default function Sidebar({ alias, device, connectionStatus }: SidebarProps) {
+  const status = serverStatus[connectionStatus];
   const Icon = /iOS|Android|mobile/i.test(device) ? Smartphone : Laptop;
   return (
     <aside
@@ -18,10 +32,17 @@ export default function Sidebar({ alias, device }: { alias: string; device: stri
           <Icon className="h-auto w-4 desktop:w-5" strokeWidth={1.6} aria-hidden />
           {deviceLabel(device)}
         </p>
+        <p role="status" className="mt-2 flex items-center gap-2 text-[13px] tracking-caption desktop:text-body">
+          <span className="grid w-4 shrink-0 place-items-center desktop:w-5" aria-hidden>
+            <span className={`size-2 rounded-full ${status.color}`} />
+          </span>
+          {status.label}
+        </p>
         <p className="mt-[13px] max-w-[48ch] text-caption leading-[1.38] tracking-[-.02em] xs:mt-[17px]
           desktop:mt-9 desktop:max-w-[32ch] desktop:text-[clamp(15px,4.7cqw,20px)] short:mt-6 short:text-[min(4.9cqw,17px)]">
-          Open Filesender on another device on the same network. Choose a peer and select
-          {' '}<strong className="font-medium text-[#15171e]">Send</strong> to share files.
+          Match the device name with the one on the receiving screen. Select
+          {' '}<strong className="font-medium text-[#15171e]">Send</strong> and choose your files.
+          The recipient can accept or decline each file.
         </p>
       </div>
     </aside>

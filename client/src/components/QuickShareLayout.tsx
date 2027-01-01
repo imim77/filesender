@@ -10,7 +10,7 @@ export default function QuickShareLayout({ device, ...props }: DeviceListProps &
       style={{ gridTemplateColumns: width + 'px minmax(0, 1fr)' }}
       data-collapsed={width === 0}
     >
-      <Sidebar alias={props.state.myName} device={device} />
+      <Sidebar alias={props.state.myName} device={device} connectionStatus={props.state.connectionStatus} />
       <div
         className="z-1 col-start-1 row-start-1 hidden w-3.5 translate-x-[10.5px] cursor-col-resize
           touch-none place-items-center justify-self-end -outline-offset-4 desktop:grid

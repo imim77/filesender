@@ -9,7 +9,7 @@ export type DeviceListProps = {
 };
 
 const messages = {
-  connected: ['No peers found', 'Open Filesender in another browser on the same network to start sharing.'],
+  connected: ['No peers found', 'Open Filesender on another device and keep both tabs open.'],
   connecting: ['Looking for peers', 'Connecting to the sharing service…'],
   disconnected: ['Connection lost', 'Check your network connection. Filesender will try again automatically.'],
 };
@@ -34,7 +34,7 @@ export default function DeviceList({ state, onSendFiles, onCancel }: DeviceListP
   const { peers, connectionStatus, peerConnectionState, transfers } = state;
   return (
     <section
-      aria-label="Nearby peers"
+      aria-label="Available peers"
       className="col-start-2 row-start-1 flex min-w-0 flex-1 flex-col justify-center overflow-hidden rounded-panel
         bg-card p-2.5 xs:p-[clamp(12px,4vw,26px)] desktop:px-6 desktop:py-[min(4dvh,4.5vw)] wide:px-[clamp(20px,4.5vw,85px)]"
     >
@@ -53,7 +53,7 @@ export default function DeviceList({ state, onSendFiles, onCancel }: DeviceListP
                   </span>
                 </h2>
                 <p className="mt-[5px] text-caption leading-[1.4] tracking-[-.03em] desktop:mt-gutter desktop:text-[clamp(16px,2.6cqw,23px)]">
-                  Nearby browser sessions available for transfer.
+                  Browser sessions connected to this server.
                 </p>
               </div>
               {connectionStatus === 'connected' && (
