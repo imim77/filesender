@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"log"
 	"log/slog"
 	"net/http"
@@ -14,9 +15,10 @@ import (
 )
 
 const (
-	pongWait   = 60 * time.Second
-	pingPeriod = (pongWait * 9) / 10
-	writeWait  = 10 * time.Second
+	defaultPongWait = 60 * time.Second
+	writeWait       = 10 * time.Second
+	// maxMessageSize is well above real SDP messages, which take a few KB.
+	maxMessageSize = 64 << 10
 )
 
 type ErrorMessage struct {
@@ -54,10 +56,18 @@ func (c *Client) readPump() {
 		c.core.unregister <- c
 	}()
 
+	c.conn.SetReadLimit(maxMessageSize)
+	c.conn.SetReadDeadline(time.Now().Add(c.core.pongWait))
+	c.conn.SetPongHandler(func(string) error {
+		return c.conn.SetReadDeadline(time.Now().Add(c.core.pongWait))
+	})
+
 	for {
 		_, message, err := c.conn.ReadMessage()
 		if err != nil {
-			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
+			if errors.Is(err, websocket.ErrReadLimit) {
+				slog.Warn("closing connection: message is too large", "limit", maxMessageSize)
+			} else if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
 				log.Printf("error: %v", err)
 			}
 			return
@@ -82,7 +92,7 @@ func (c *Client) readPump() {
 }
 
 func (c *Client) writePump() {
-	ticker := time.NewTicker(pingPeriod)
+	ticker := time.NewTicker(c.core.pongWait * 9 / 10)
 	defer func() {
 		ticker.Stop()
 		c.conn.Close()

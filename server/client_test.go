@@ -30,7 +30,11 @@ type serverMessage struct {
 
 func startTestServer(t *testing.T) string {
 	t.Helper()
-	core := NewCore()
+	return serveCore(t, NewCore())
+}
+
+func serveCore(t *testing.T, core *Core) string {
+	t.Helper()
 	go core.run()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		serveWs(core, &websocket.Upgrader{}, w, r)
