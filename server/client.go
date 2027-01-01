@@ -42,6 +42,8 @@ type Client struct {
 	core *Core
 	conn *websocket.Conn
 	send chan any
+	// info is changed only through Core.updateInfo, on the readPump goroutine.
+	// Every other goroutine must hold core.mu to read it.
 	info ClientInfo
 }
 
@@ -70,8 +72,8 @@ func (c *Client) readPump() {
 		switch msg.Type {
 		case "UPDATE":
 			if msg.Info != nil {
-				c.info.ClientInfoWithoutId = *msg.Info
-				c.core.broadcast <- UpdateMessage{Type: "UPDATE", Peer: c.info}
+				peer := c.core.updateInfo(c, *msg.Info)
+				c.core.broadcast <- UpdateMessage{Type: "UPDATE", Peer: peer}
 			}
 		case "OFFER", "ANSWER", "CANDIDATE":
 			if msg.Target != "" {

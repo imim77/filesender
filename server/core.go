@@ -173,6 +173,15 @@ func (c *Core) sendTo(targetId string, msg WsClientMessage, cli *Client) {
 	}
 }
 
+// updateInfo replaces the client's info and returns a copy that is safe to share.
+func (c *Core) updateInfo(client *Client, info ClientInfoWithoutId) ClientInfo {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	client.info.ClientInfoWithoutId = info
+	return client.info
+}
+
 func (c *Core) getPeers(excludeId uuid.UUID) ([]ClientInfo, []*Client) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
