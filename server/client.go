@@ -6,12 +6,10 @@ import (
 	"log"
 	"log/slog"
 	"net/http"
-	"os"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
-	"github.com/joho/godotenv"
 )
 
 const (
@@ -127,10 +125,7 @@ func (c *Client) writePump() {
 	}
 }
 
-func serveWs(core *Core, upgrader *websocket.Upgrader, w http.ResponseWriter, r *http.Request) {
-	if err := godotenv.Load(); err != nil {
-		slog.Error("error loading .env file", "error", err)
-	}
+func serveWs(core *Core, upgrader *websocket.Upgrader, iceServers []IceServerInfo, w http.ResponseWriter, r *http.Request) {
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		slog.Error("error upgrading a connection", "error", err, "origin", r.Header.Get("Origin"))
@@ -138,12 +133,6 @@ func serveWs(core *Core, upgrader *websocket.Upgrader, w http.ResponseWriter, r 
 	}
 	client := newClient(conn, core)
 	client.info.Id = uuid.New()
-	externalIceServers, err := parseExternalIceServers(os.Getenv("EXTERNAL_ICE_SERVERS_JSON"))
-	if err != nil {
-		slog.Error("invalid EXTERNAL_ICE_SERVERS_JSON", "error", err)
-		externalIceServers = nil
-	}
-
-	client.core.register <- registration{client: client, iceServers: externalIceServers}
+	client.core.register <- registration{client: client, iceServers: iceServers}
 	go client.readPump()
 }

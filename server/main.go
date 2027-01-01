@@ -45,7 +45,7 @@ func run(ctx context.Context, stdout, stderr io.Writer) error {
 	go core.run()
 	upgrader := &websocket.Upgrader{CheckOrigin: checkOrigin(allowedOrigins)}
 	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		serveWs(core, upgrader, w, r)
+		serveWs(core, upgrader, cfg.ExternalIceServers, w, r)
 	})
 
 	srv := NewServer(cfg, wsHandler)

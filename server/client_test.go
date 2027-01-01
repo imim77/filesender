@@ -18,14 +18,15 @@ const testTimeout = 10 * time.Second
 
 // serverMessage holds the fields of every message the server sends.
 type serverMessage struct {
-	Type      string          `json:"type"`
-	Client    ClientInfo      `json:"client"`
-	Peers     []ClientInfo    `json:"peers"`
-	Peer      ClientInfo      `json:"peer"`
-	PeerID    uuid.UUID       `json:"peerId"`
-	SessionID string          `json:"sessionId"`
-	SDP       string          `json:"sdp"`
-	Candidate json.RawMessage `json:"candidate"`
+	Type       string          `json:"type"`
+	Client     ClientInfo      `json:"client"`
+	Peers      []ClientInfo    `json:"peers"`
+	IceServers []IceServerInfo `json:"iceServers"`
+	Peer       ClientInfo      `json:"peer"`
+	PeerID     uuid.UUID       `json:"peerId"`
+	SessionID  string          `json:"sessionId"`
+	SDP        string          `json:"sdp"`
+	Candidate  json.RawMessage `json:"candidate"`
 }
 
 func startTestServer(t *testing.T) string {
@@ -37,7 +38,7 @@ func serveCore(t *testing.T, core *Core) string {
 	t.Helper()
 	go core.run()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		serveWs(core, &websocket.Upgrader{}, w, r)
+		serveWs(core, &websocket.Upgrader{}, nil, w, r)
 	}))
 	t.Cleanup(srv.Close)
 	return "ws" + strings.TrimPrefix(srv.URL, "http")
