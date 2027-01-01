@@ -33,7 +33,7 @@ type serverProcess struct {
 }
 
 // startServerProcess runs the server on addr without the project's .env file.
-func startServerProcess(t *testing.T, addr string) *serverProcess {
+func startServerProcess(t *testing.T, addr string, env ...string) *serverProcess {
 	t.Helper()
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -49,7 +49,7 @@ func startServerProcess(t *testing.T, addr string) *serverProcess {
 		output: new(bytes.Buffer),
 	}
 	p.cmd.Dir = t.TempDir()
-	p.cmd.Env = []string{runServerEnv + "=1", "HOST=" + host, "PORT=" + port}
+	p.cmd.Env = append([]string{runServerEnv + "=1", "HOST=" + host, "PORT=" + port}, env...)
 	p.cmd.Stdout = p.output
 	p.cmd.Stderr = p.output
 	if err := p.cmd.Start(); err != nil {

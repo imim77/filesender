@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/joho/godotenv"
 )
 
@@ -25,6 +27,13 @@ func run(ctx context.Context, stdout, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("failed to parse ICE servers")
 	}
+	allowedOrigins, err := parseAllowedOrigins(os.Getenv("WEB_URL"))
+	if err != nil {
+		return fmt.Errorf("invalid WEB_URL: %w", err)
+	}
+	if len(allowedOrigins) == 0 {
+		slog.Warn("WEB_URL is not set, so WebSocket connections from every website are accepted")
+	}
 	cfg := Config{
 		Host:               os.Getenv("HOST"),
 		Port:               os.Getenv("PORT"),
@@ -32,8 +41,9 @@ func run(ctx context.Context, stdout, stderr io.Writer) error {
 	}
 	core := NewCore()
 	go core.run()
+	upgrader := &websocket.Upgrader{CheckOrigin: checkOrigin(allowedOrigins)}
 	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		serveWs(core, w, r)
+		serveWs(core, upgrader, w, r)
 	})
 
 	srv := NewServer(cfg, wsHandler)
