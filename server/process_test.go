@@ -8,6 +8,8 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -152,6 +154,32 @@ func TestLogsContainNoSDPOrCandidates(t *testing.T) {
 		if strings.Contains(output, secret) {
 			t.Errorf("server output contains %q:\n%s", secret, output)
 		}
+	}
+}
+
+func TestICEServersAreReadOnlyAtStartup(t *testing.T) {
+	const initial = "turn:initial.example.com"
+	server := startServerProcess(t, freeAddr(t), `EXTERNAL_ICE_SERVERS_JSON=[{"urls":["`+initial+`"],"username":"u","credential":"c"}]`)
+	server.waitUntilReady(t)
+	// Reading this file, or a missing one, would log an error.
+	env := filepath.Join(server.cmd.Dir, ".env")
+	if err := os.WriteFile(env, []byte("not a valid line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 3 {
+		_, hello := dial(t, server.url)
+		if got := hello.IceServers; len(got) != 1 || !slices.Equal(got[0].URLs, []string{initial}) || got[0].Username != "u" || got[0].Credential != "c" {
+			t.Errorf("ICE servers in HELLO = %+v, want the ones set at startup", got)
+		}
+	}
+
+	if err := server.cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	server.wait(t)
+	if output := server.output.String(); strings.Contains(output, ".env") {
+		t.Errorf("the server read .env again:\n%s", output)
 	}
 }
 
