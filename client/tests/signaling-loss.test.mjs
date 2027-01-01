@@ -273,11 +273,11 @@ test('draining bufferedAmount extends the 120s active timeout while stalled buff
   await tick();
   channels[0].onmessage({ data: JSON.stringify({ type: 'accept', id: 1 }) });
   await tick();
-  assert.ok(channels[0].bufferedAmount >= 1_000_000);
+  assert.ok(channels[0].bufferedAmount >= 256_000);
 
   disconnect();
   // Drain partially before 120s -> must stay open and re-arm.
-  channels[0].bufferedAmount = 400_000;
+  channels[0].bufferedAmount = 200_000;
   t.mock.timers.tick(120_000);
   assert.equal(channels[0].readyState, 'open');
   assert.equal(controllers[0].detachedPeers.size, 1);
@@ -303,7 +303,7 @@ test('bufferedAmount stalled from detach time destroys the detached peer at 120s
   await tick();
   channels[0].onmessage({ data: JSON.stringify({ type: 'accept', id: 1 }) });
   await tick();
-  assert.ok(channels[0].bufferedAmount >= 1_000_000);
+  assert.ok(channels[0].bufferedAmount >= 256_000);
   disconnect();
 
   // No drain progress at all during 120s -> destroyed at 120s.

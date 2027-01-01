@@ -440,30 +440,34 @@ test('late acknowledgement and progress from a previous transfer do not affect t
   };
   const partitions = id => sent.filter(message => message.type === 'partition' && message.id === id).length;
 
+  const confirmWindow = id => {
+    for (const offset of [64_000, 128_000, 192_000, 256_000]) receive({ type: 'partition-received', id, offset });
+  };
+
   const content = new Uint8Array(3_000_000);
   peer.sendFiles([new File([content], 'old'), new File([content], 'new')]);
   receive({ type: 'accept', id: 1 });
-  await waitFor(message => message.type === 'partition' && message.id === 1);
+  await waitFor(message => message.type === 'partition' && message.id === 1 && message.offset === 256_000);
 
   // The first transfer ends early, while its acknowledgements can still be in flight.
   failNextSend = true;
-  receive({ type: 'partition-received', id: 1, offset: 1_024_000 });
+  confirmWindow(1);
   await waitFor(message => message.type === 'file-offer' && message.id === 2);
   receive({ type: 'progress', id: 1, progress: 0.4 });
   receive({ type: 'accept', id: 2 });
-  await waitFor(message => message.type === 'partition' && message.id === 2);
+  await waitFor(message => message.type === 'partition' && message.id === 2 && message.offset === 256_000);
 
   const sentBefore = sent.length;
-  receive({ type: 'partition-received', id: 1, offset: 1_024_000 });
+  confirmWindow(1);
   receive({ type: 'progress', id: 1, progress: 0.5 });
   await settle();
   assert.equal(sent.length, sentBefore);
   assert.deepEqual(progress, []);
 
-  receive({ type: 'partition-received', id: 2, offset: 1_024_000 });
+  confirmWindow(2);
   receive({ type: 'progress', id: 2, progress: 0.25 });
   await settle();
-  assert.equal(partitions(2), 2);
+  assert.ok(partitions(2) > 4);
   assert.deepEqual(progress, [0.25]);
 });
 
