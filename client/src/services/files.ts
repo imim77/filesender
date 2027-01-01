@@ -1,5 +1,5 @@
 const DEFAULT_CHUNK_SIZE_BYTES = 64_000;
-const DEFAULT_MAX_PARTITION_SIZE_BYTES = 1_000_000;
+const DEFAULT_MAX_PARTITION_SIZE_BYTES = 64_000;
 
 export class FileChunker {
     private readonly chunkSize: number;
@@ -7,6 +7,7 @@ export class FileChunker {
     private offset = 0;
     private partitionSize = 0;
     private inProgress = false;
+    private canceled = false;
 
     readonly file: File;
     private readonly onChunk: (chunk: ArrayBuffer) => void;
@@ -41,6 +42,14 @@ export class FileChunker {
         return this.offset;
     }
 
+    get isReading(): boolean {
+        return this.inProgress;
+    }
+
+    cancel(): void {
+        this.canceled = true;
+    }
+
     async nextPartition(): Promise<{ offset: number; fileEnd: boolean }> {
         if (this.inProgress) {
             throw new Error('Partition read already in progress');
@@ -55,14 +64,14 @@ export class FileChunker {
         try {
             while (!this.isFileEnd && !this.isPartitionEnd()) {
                 const chunk = await this.readChunk();
-                if (chunk.byteLength === 0) break;
+                if (this.canceled || chunk.byteLength === 0) break;
 
                 this.offset += chunk.byteLength;
                 this.partitionSize += chunk.byteLength;
                 this.onChunk(chunk);
             }
 
-            if (!this.isFileEnd && this.isPartitionEnd()) {
+            if (!this.canceled && !this.isFileEnd && this.isPartitionEnd()) {
                 this.onPartitionEnd(this.offset);
             }
 
@@ -184,6 +193,7 @@ export class FileDigester {
         if (this.settled) return;
 
         this.settled = true;
+        this.buffer.length = 0;
         this.rejectDone(reason ?? new Error("File digest aborted"));
     }
 
@@ -192,6 +202,7 @@ export class FileDigester {
 
         this.settled = true;
         const blob = new Blob(this.buffer, { type: this.mime });
+        this.buffer.length = 0;
         const file: ReceivedFile = {
             name: this.meta.name,
             mime: this.mime,

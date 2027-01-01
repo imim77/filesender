@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"log"
 	"log/slog"
 	"net/http"
@@ -14,12 +15,11 @@ import (
 )
 
 const (
-	pongWait   = 60 * time.Second
-	pingPeriod = (pongWait * 9) / 10
-	writeWait  = 10 * time.Second
+	defaultPongWait = 60 * time.Second
+	writeWait       = 10 * time.Second
+	// maxMessageSize is well above real SDP messages, which take a few KB.
+	maxMessageSize = 64 << 10
 )
-
-var upgarder = websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
 
 type ErrorMessage struct {
 	Type string `json:"type"`
@@ -42,6 +42,8 @@ type Client struct {
 	core *Core
 	conn *websocket.Conn
 	send chan any
+	// info is changed only through Core.updateInfo, on the readPump goroutine.
+	// Every other goroutine must hold core.mu to read it.
 	info ClientInfo
 }
 
@@ -54,10 +56,18 @@ func (c *Client) readPump() {
 		c.core.unregister <- c
 	}()
 
+	c.conn.SetReadLimit(maxMessageSize)
+	c.conn.SetReadDeadline(time.Now().Add(c.core.pongWait))
+	c.conn.SetPongHandler(func(string) error {
+		return c.conn.SetReadDeadline(time.Now().Add(c.core.pongWait))
+	})
+
 	for {
 		_, message, err := c.conn.ReadMessage()
 		if err != nil {
-			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
+			if errors.Is(err, websocket.ErrReadLimit) {
+				slog.Warn("closing connection: message is too large", "limit", maxMessageSize)
+			} else if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
 				log.Printf("error: %v", err)
 			}
 			return
@@ -70,8 +80,8 @@ func (c *Client) readPump() {
 		switch msg.Type {
 		case "UPDATE":
 			if msg.Info != nil {
-				c.info.ClientInfoWithoutId = *msg.Info
-				c.core.broadcast <- UpdateMessage{Type: "UPDATE", Peer: c.info}
+				peer := c.core.updateInfo(c, *msg.Info)
+				c.core.broadcast <- UpdateMessage{Type: "UPDATE", Peer: peer}
 			}
 		case "OFFER", "ANSWER", "CANDIDATE":
 			if msg.Target != "" {
@@ -82,7 +92,7 @@ func (c *Client) readPump() {
 }
 
 func (c *Client) writePump() {
-	ticker := time.NewTicker(pingPeriod)
+	ticker := time.NewTicker(c.core.pongWait * 9 / 10)
 	defer func() {
 		ticker.Stop()
 		c.conn.Close()
@@ -108,13 +118,13 @@ func (c *Client) writePump() {
 	}
 }
 
-func serveWs(core *Core, w http.ResponseWriter, r *http.Request) {
+func serveWs(core *Core, upgrader *websocket.Upgrader, w http.ResponseWriter, r *http.Request) {
 	if err := godotenv.Load(); err != nil {
 		slog.Error("error loading .env file", "error", err)
 	}
-	conn, err := upgarder.Upgrade(w, r, nil)
+	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		slog.Error("error upgrading a connection", "error", err)
+		slog.Error("error upgrading a connection", "error", err, "origin", r.Header.Get("Origin"))
 		return
 	}
 	client := newClient(conn, core)

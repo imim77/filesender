@@ -1,12 +1,32 @@
-import { FileChunker, FileDigester, type ReceivedFile } from './files';
+import { FileChunker, FileDigester, type FileMeta, type ReceivedFile } from './files';
 import type { IceServerInfo, SignalingConnection } from './signaling';
 
 type TransferMessage =
-    | { type: 'header'; name: string; mime?: string; size: number }
-    | { type: 'partition'; offset: number }
-    | { type: 'partition-received'; offset: number }
-    | { type: 'progress'; progress: number }
-    | { type: 'transfer-complete' };
+    | ({ type: 'file-offer'; id: number } & FileMeta)
+    | { type: 'accept' | 'decline' | 'cancel' | 'file-received' | 'receive-failed'; id: number }
+    | { type: 'partition'; id: number; offset: number }
+    | { type: 'partition-received'; id: number; offset: number }
+    | { type: 'progress'; id: number; progress: number };
+
+export type OutgoingTransfer =
+    | { status: 'waiting' | 'sending'; name: string; size: number; progress: number; canCancel: boolean }
+    | { status: 'declined' | 'expired' | 'canceled' | 'failed'; name: string };
+
+// null clears the entry once every queued file has been delivered.
+type TransferListener = (transfer: OutgoingTransfer | null) => void;
+
+type RequestConsent = (file: FileMeta, signal: AbortSignal) => Promise<boolean>;
+
+const DETACHED_IDLE_TIMEOUT_MS = 10_000;
+const DETACHED_ACTIVE_TIMEOUT_MS = 120_000;
+
+// Bytes that may be sent before the receiver confirms them. Too few leave the connection
+// idle between confirmations; too many overflow router buffers, and WebRTC recovers slowly.
+const INITIAL_WINDOW = 256_000;
+const MIN_WINDOW = 128_000;
+const MAX_WINDOW = 4_000_000;
+// Measured: 1.25 keeps the connection busy, while 1.5 can already overload a slow, unstable one.
+const WINDOW_GAIN = 1.25;
 
 export class Peer {
     pc: RTCPeerConnection | null = null;
@@ -18,7 +38,12 @@ export class Peer {
     isCaller = false;
     iceServers: IceServerInfo[] = [];
     onConnectionStateChange?: (state: RTCPeerConnectionState) => void;
+    onTransfer?: TransferListener;
 
+    private onDetachedClose?: () => void;
+    private idleTimer: ReturnType<typeof setTimeout> | null = null;
+    private lastBufferedAmount: number | null = null;
+    private waitingForOpen: File[] = [];
     private pendingCandidates: RTCIceCandidateInit[] = [];
     private lastConnectionState: RTCPeerConnectionState | null = null;
     private readonly fileTransfer: FileTransfer;
@@ -28,32 +53,71 @@ export class Peer {
         peerId,
         sessionId,
         onConnectionStateChange,
+        requestConsent,
+        onFileReceived,
+        onTransfer,
     }: {
         signaling: SignalingConnection;
         peerId: string;
         sessionId: string;
+        requestConsent: RequestConsent;
+        onFileReceived: (file: ReceivedFile) => void;
         onConnectionStateChange?: (state: RTCPeerConnectionState) => void;
+        onTransfer?: TransferListener;
     }) {
         this.signaling = signaling;
         this.peerId = peerId;
         this.sessionId = sessionId;
         this.onConnectionStateChange = onConnectionStateChange;
+        this.onTransfer = onTransfer;
 
         this.fileTransfer = new FileTransfer({
             peerId,
             sendRaw: (payload) => this.sendData(payload),
-            onFileReceived: (file) => this.handleReceivedFile(file),
+            requestConsent,
+            onFileReceived,
             onProgress: (progress) => {
                 console.log('[WebRTC] transfer progress', { peerId: this.peerId, sessionId: this.sessionId, progress });
             },
             onTransferCompleted: () => {
-                console.log('[WebRTC] transfer completed', { peerId: this.peerId, sessionId: this.sessionId });
+                console.log('[WebRTC] file received by peer', { peerId: this.peerId, sessionId: this.sessionId });
+            },
+            onTransfer: (transfer) => {
+                this.onTransfer?.(transfer);
+            },
+            onStateChange: () => {
+                this.refreshIdleTimer();
             },
         });
     }
 
     sendFiles(files: FileList | File[]): void {
-        this.fileTransfer.sendFiles(files);
+        if (this.dc?.readyState === 'open') {
+            this.fileTransfer.sendFiles(files);
+        } else if (
+            this.pc &&
+            this.pc.connectionState !== 'failed' &&
+            this.pc.connectionState !== 'closed' &&
+            (!this.dc || this.dc.readyState === 'connecting')
+        ) {
+            this.waitingForOpen.push(...Array.from(files));
+        }
+    }
+
+    cancelSend(): void {
+        this.waitingForOpen = [];
+        this.fileTransfer.cancelSend();
+    }
+
+    private updateReadiness(): void {
+        const state = this.pc?.connectionState ?? 'closed';
+        const dcState = this.dc?.readyState;
+        this.isConnected = state === 'connected' && dcState === 'open';
+        const reportedState: RTCPeerConnectionState =
+            state === 'connected' && !this.isConnected
+                ? (dcState === 'closing' || dcState === 'closed' ? 'closed' : 'connecting')
+                : state;
+        this.onConnectionStateChange?.(reportedState);
     }
 
     createPeerConnection(): void {
@@ -100,9 +164,8 @@ export class Peer {
             if (!state || state === this.lastConnectionState) return;
 
             this.lastConnectionState = state;
-            this.onConnectionStateChange?.(state);
+            this.updateReadiness();
             if (state === 'connected') {
-                this.isConnected = true;
                 console.log('[WebRTC] peer connected', {
                     sessionId: this.sessionId,
                     peerId: this.peerId,
@@ -113,7 +176,10 @@ export class Peer {
             }
 
             if (state === 'disconnected' || state === 'failed' || state === 'closed') {
-                this.isConnected = false;
+                if (state === 'failed' || state === 'closed') {
+                    this.waitingForOpen = [];
+                    this.fileTransfer.destroy();
+                }
                 console.warn('[WebRTC] peer not connected', {
                     state,
                     sessionId: this.sessionId,
@@ -144,21 +210,42 @@ export class Peer {
         this.dc = dc;
         dc.binaryType = 'arraybuffer';
 
-        dc.onopen = () => {
-            console.log('Data channel opened');
+        const handleOpen = () => {
+            this.updateReadiness();
+            if (this.waitingForOpen.length) {
+                this.fileTransfer.sendFiles(this.waitingForOpen.splice(0));
+            }
         };
 
+        dc.onopen = handleOpen;
+
         dc.onmessage = (event) => {
+            this.refreshIdleTimer();
             void this.fileTransfer.handleIncomingMessage(event.data as string | ArrayBuffer | Blob);
         };
 
+        // Sending a message fills the buffer, so an idle detached peer gets the
+        // short timeout only once that message has left.
+        dc.onbufferedamountlow = () => this.refreshIdleTimer();
+
         dc.onclose = () => {
-            console.log('Data channel closed');
+            if (this.onDetachedClose) {
+                this.destroy();
+                return;
+            }
+            this.waitingForOpen = [];
+            this.fileTransfer.destroy();
+            this.updateReadiness();
         };
 
         dc.onerror = (error) => {
             console.error('Data channel error:', error);
+            dc.close();
         };
+
+        if (dc.readyState === 'open') {
+            handleOpen();
+        }
     }
 
     createDataChannel(): void {
@@ -171,17 +258,22 @@ export class Peer {
         if (!this.pc) {
             this.createPeerConnection();
         }
-        if (!this.pc) return;
+        const pc = this.pc;
+        if (!pc) return;
 
         try {
             console.log('[WebRTC] received offer', {
                 sessionId: this.sessionId,
                 peerId: this.peerId,
             });
-            await this.pc.setRemoteDescription(offer);
+            await pc.setRemoteDescription(offer);
+            if (this.pc !== pc) return;
             await this.flushPendingCandidates();
-            const answer = await this.pc.createAnswer();
-            await this.pc.setLocalDescription(answer);
+            if (this.pc !== pc) return;
+            const answer = await pc.createAnswer();
+            if (this.pc !== pc) return;
+            await pc.setLocalDescription(answer);
+            if (this.pc !== pc) return;
 
             console.log('[WebRTC] sending answer', {
                 sessionId: this.sessionId,
@@ -194,33 +286,39 @@ export class Peer {
                 sdp: answer.sdp ?? '',
             });
         } catch (error) {
+            if (this.pc !== pc) return;
             console.error('Failed to handle offer:', error);
         }
     }
 
     async HandleAnswer(answer: RTCSessionDescriptionInit): Promise<void> {
-        if (!this.pc) return;
+        const pc = this.pc;
+        if (!pc) return;
 
         try {
             console.log('[WebRTC] received answer', {
                 sessionId: this.sessionId,
                 peerId: this.peerId,
             });
-            await this.pc.setRemoteDescription(answer);
+            await pc.setRemoteDescription(answer);
+            if (this.pc !== pc) return;
             await this.flushPendingCandidates();
+            if (this.pc !== pc) return;
         } catch (error) {
+            if (this.pc !== pc) return;
             console.error('Failed to handle answer:', error);
         }
     }
 
     async HandleCandidate(candidate: RTCIceCandidateInit | RTCIceCandidate): Promise<void> {
-        if (!this.pc) return;
+        const pc = this.pc;
+        if (!pc) return;
 
         try {
             const normalized = candidate instanceof RTCIceCandidate ? candidate.toJSON() : candidate;
             if (!normalized?.candidate) return;
 
-            if (!this.pc.remoteDescription) {
+            if (!pc.remoteDescription) {
                 console.log('[WebRTC] queue remote ICE candidate until remote description', {
                     sessionId: this.sessionId,
                     peerId: this.peerId,
@@ -233,18 +331,87 @@ export class Peer {
                 sessionId: this.sessionId,
                 peerId: this.peerId,
             });
-            await this.pc.addIceCandidate(new RTCIceCandidate(normalized));
+            await pc.addIceCandidate(new RTCIceCandidate(normalized));
+            if (this.pc !== pc) return;
         } catch (error) {
+            if (this.pc !== pc) return;
             console.error('Failed to add ICE candidate', error);
         }
     }
 
+    detachSignaling(onClose: () => void): void {
+        this.onDetachedClose = onClose;
+        this.onTransfer = undefined;
+        this.onConnectionStateChange = state => {
+            if (state === 'closed' || state === 'failed') this.destroy();
+        };
+        if (
+            this.dc?.readyState !== 'open' ||
+            this.pc?.connectionState === 'failed' ||
+            this.pc?.connectionState === 'closed'
+        ) {
+            this.destroy();
+            return;
+        }
+        if (this.pc) {
+            this.pc.onicecandidate = null;
+            this.pc.ondatachannel = null;
+        }
+        this.refreshIdleTimer();
+    }
+
+    private refreshIdleTimer(): void {
+        if (!this.onDetachedClose || this.dc?.readyState !== 'open') return;
+        const bufferedAmount = this.dc.bufferedAmount ?? 0;
+        // Use a shorter grace window when idle, keeping 120s for active transfers
+        // and the 60-second consent prompt.
+        const timeoutMs =
+            this.fileTransfer.isIdle() && bufferedAmount === 0
+                ? DETACHED_IDLE_TIMEOUT_MS
+                : DETACHED_ACTIVE_TIMEOUT_MS;
+        this.armIdleTimer(timeoutMs, bufferedAmount);
+    }
+
+    private armIdleTimer(timeoutMs: number, observedBufferedAmount: number): void {
+        if (this.idleTimer !== null) {
+            clearTimeout(this.idleTimer);
+        }
+        this.lastBufferedAmount = observedBufferedAmount;
+        this.idleTimer = setTimeout(() => {
+            this.idleTimer = null;
+            const bufferedAmount = this.dc?.bufferedAmount ?? 0;
+            if (
+                timeoutMs === DETACHED_ACTIVE_TIMEOUT_MS &&
+                bufferedAmount > 0 &&
+                this.lastBufferedAmount !== null &&
+                bufferedAmount < this.lastBufferedAmount
+            ) {
+                this.armIdleTimer(DETACHED_ACTIVE_TIMEOUT_MS, bufferedAmount);
+                return;
+            }
+            this.destroy();
+        }, timeoutMs);
+    }
+
     destroy(): void {
+        if (this.idleTimer !== null) {
+            clearTimeout(this.idleTimer);
+            this.idleTimer = null;
+        }
+        this.lastBufferedAmount = null;
+        const onDetachedClose = this.onDetachedClose;
+        if (onDetachedClose) {
+            this.onConnectionStateChange = undefined;
+            this.onDetachedClose = undefined;
+            onDetachedClose();
+        }
+        this.waitingForOpen = [];
         this.fileTransfer.destroy();
 
         if (this.dc) {
             this.dc.onopen = null;
             this.dc.onmessage = null;
+            this.dc.onbufferedamountlow = null;
             this.dc.onclose = null;
             this.dc.onerror = null;
             this.dc.close();
@@ -267,10 +434,13 @@ export class Peer {
     }
 
     private async createOffer() {
-        if (!this.pc) return;
+        const pc = this.pc;
+        if (!pc) return;
         try {
-            const offer = await this.pc.createOffer();
-            await this.pc.setLocalDescription(offer);
+            const offer = await pc.createOffer();
+            if (this.pc !== pc) return;
+            await pc.setLocalDescription(offer);
+            if (this.pc !== pc) return;
             console.log('[WebRTC] sending offer', {
                 sessionId: this.sessionId,
                 peerId: this.peerId,
@@ -282,6 +452,7 @@ export class Peer {
                 sdp: offer.sdp ?? '',
             });
         } catch (error) {
+            if (this.pc !== pc) return;
             console.error('Failed to create offer:', error);
         }
     }
@@ -292,13 +463,15 @@ export class Peer {
         }
         if (typeof payload === 'string') {
             this.dc.send(payload);
-            return;
+        } else {
+            this.dc.send(new Uint8Array(payload));
         }
-        this.dc.send(new Uint8Array(payload));
+        this.refreshIdleTimer();
     }
 
     private async flushPendingCandidates(): Promise<void> {
-        if (!this.pc || !this.pc.remoteDescription || this.pendingCandidates.length === 0) {
+        const pc = this.pc;
+        if (!pc || !pc.remoteDescription || this.pendingCandidates.length === 0) {
             return;
         }
 
@@ -306,13 +479,16 @@ export class Peer {
         this.pendingCandidates = [];
 
         for (const candidate of candidates) {
+            if (this.pc !== pc) return;
             try {
                 console.log('[WebRTC] flush queued ICE candidate', {
                     sessionId: this.sessionId,
                     peerId: this.peerId,
                 });
-                await this.pc.addIceCandidate(new RTCIceCandidate(candidate));
+                await pc.addIceCandidate(new RTCIceCandidate(candidate));
+                if (this.pc !== pc) return;
             } catch (error) {
+                if (this.pc !== pc) return;
                 console.error('Failed to flush ICE candidate', error);
             }
         }
@@ -368,25 +544,6 @@ export class Peer {
         }
     }
 
-    private handleReceivedFile(file: ReceivedFile): void {
-        console.log('[WebRTC] file received', {
-            peerId: this.peerId,
-            sessionId: this.sessionId,
-            name: file.name,
-            size: file.size,
-            mime: file.mime,
-        });
-
-        const url = URL.createObjectURL(file.blob);
-        const anchor = document.createElement('a');
-        anchor.href = url;
-        anchor.download = file.name;
-        anchor.style.display = 'none';
-        document.body.appendChild(anchor);
-        anchor.click();
-        anchor.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-    }
 }
 
 class FileTransfer {
@@ -395,25 +552,55 @@ class FileTransfer {
     onFileReceived?: (file: ReceivedFile) => void;
     onProgress?: (progress: number) => void;
     onTransferCompleted?: () => void;
+    private onTransfer?: TransferListener;
+    private onStateChange?: () => void;
+
+    private requestConsent: RequestConsent;
+    private incoming?: { id: number; controller: AbortController };
+    private outgoingId = 0;
+    private pending?: { file: File; timer: ReturnType<typeof setTimeout> };
 
     private filesQueue: File[] = [];
     private busy = false;
     private chunker: FileChunker | null = null;
+    private outgoingProgress = 0;
+    private window = INITIAL_WINDOW;
+    private bytesConfirmed = 0;
+    private shortestDelay = Infinity;
+    private bytesPerMs = 0;
+    private readonly unconfirmed = new Map<number, { sentAt: number; confirmedBefore: number }>();
     private digester: FileDigester | null = null;
     private lastProgress = 0;
 
     constructor(opts: {
         peerId: string;
         sendRaw: (payload: string | ArrayBuffer) => void;
+        requestConsent: RequestConsent;
         onFileReceived?: (file: ReceivedFile) => void;
         onProgress?: (progress: number) => void;
         onTransferCompleted?: () => void;
+        onTransfer?: TransferListener;
+        onStateChange?: () => void;
     }) {
+        this.requestConsent = opts.requestConsent;
         this.peerId = opts.peerId;
         this.sendRaw = opts.sendRaw;
         this.onFileReceived = opts.onFileReceived;
         this.onProgress = opts.onProgress;
         this.onTransferCompleted = opts.onTransferCompleted;
+        this.onTransfer = opts.onTransfer;
+        this.onStateChange = opts.onStateChange;
+    }
+
+    isIdle(): boolean {
+        return (
+            !this.busy &&
+            !this.pending &&
+            !this.incoming &&
+            this.digester === null &&
+            this.chunker === null &&
+            this.filesQueue.length === 0
+        );
     }
 
     sendFiles(files: FileList | File[]): void {
@@ -426,9 +613,26 @@ class FileTransfer {
         void this.dequeueFile();
     }
 
+    cancelSend(): void {
+        const file = this.pending?.file ?? this.chunker?.file;
+        if (!file || this.chunker?.isFileEnd) return;
+        this.clearPending();
+        this.chunker?.cancel();
+        this.chunker = null;
+        this.filesQueue = [];
+        this.busy = false;
+        try {
+            this.sendJSON({ type: 'cancel', id: this.outgoingId });
+        } catch {
+            // A closed channel also releases the receiver's partial download.
+        }
+        this.onTransfer?.({ status: 'canceled', name: file.name });
+        this.onStateChange?.();
+    }
+
     async handleIncomingMessage(message: string | ArrayBuffer | Blob): Promise<void> {
         if (typeof message !== 'string') {
-            await this.onChunkReceived(message);
+            this.onChunkReceived(message);
             return;
         }
 
@@ -440,119 +644,309 @@ class FileTransfer {
             return;
         }
 
+        if (!parsed || typeof parsed !== 'object') return;
         console.log('[WebRTC] transfer message', { peerId: this.peerId, type: parsed.type });
 
         switch (parsed.type) {
-            case 'header':
-                this.onFileHeader(parsed);
+            case 'file-offer':
+                await this.receiveOffer(parsed);
                 return;
+            case 'cancel':
+                if (this.incoming?.id === parsed.id) {
+                    this.cancelIncoming();
+                    this.onStateChange?.();
+                }
+                return;
+            case 'accept':
+                if (parsed.id !== this.outgoingId || !this.pending) return;
+                await this.startSending(this.pending.file);
+                return;
+            case 'decline': {
+                if (parsed.id !== this.outgoingId || !this.pending) return;
+                const { name } = this.pending.file;
+                this.clearPending();
+                this.onTransfer?.({ status: 'declined', name });
+                console.info('[WebRTC] file declined', this.peerId);
+                await this.dequeueFile();
+                return;
+            }
             case 'partition':
-                this.onReceivedPartitionEnd(parsed.offset);
+                if (this.incoming?.id !== parsed.id) return;
+                this.onReceivedPartitionEnd(parsed.id, parsed.offset);
                 return;
             case 'partition-received':
-                await this.sendNextPartition();
+                if (parsed.id !== this.outgoingId || !this.chunker) return;
+                this.confirmPartition(parsed.offset);
+                await this.sendPartitions();
                 return;
             case 'progress':
-                this.onDownloadProgress(parsed.progress);
+                if (parsed.id !== this.outgoingId || !this.chunker) return;
+                this.onOutgoingProgress(parsed.progress);
                 return;
-            case 'transfer-complete':
+            case 'file-received':
+                if (parsed.id !== this.outgoingId || !this.chunker?.isFileEnd) return;
                 await this.onTransferCompletedByPeer();
                 return;
+            case 'receive-failed': {
+                const file = this.pending?.file ?? this.chunker?.file;
+                if (parsed.id !== this.outgoingId || !file) return;
+                console.error('[WebRTC] peer failed to receive file', { peerId: this.peerId, id: parsed.id });
+                this.clearPending();
+                this.chunker?.cancel();
+                this.chunker = null;
+                this.onTransfer?.({ status: 'failed', name: file.name });
+                await this.dequeueFile();
+                return;
+            }
             default:
                 return;
         }
     }
 
     destroy(): void {
+        const interrupted = this.pending?.file ?? this.chunker?.file;
+        this.clearPending();
+        this.cancelIncoming();
         this.filesQueue = [];
         this.busy = false;
+        this.chunker?.cancel();
         this.chunker = null;
-        this.digester?.abort(new Error('transfer destroyed'));
-        this.digester = null;
         this.lastProgress = 0;
+        if (interrupted) this.onTransfer?.({ status: 'failed', name: interrupted.name });
     }
 
     private async dequeueFile() {
         const file = this.filesQueue.shift();
         if (!file) {
             this.busy = false;
+            this.onStateChange?.();
             return;
         }
 
         this.busy = true;
-        await this.sendFile(file);
+        try {
+            await this.sendFile(file);
+        } catch (error) {
+            this.failSend(file, error);
+        }
     }
 
     private async sendFile(file: File) {
+        this.outgoingProgress = 0;
         this.sendJSON({
-            type: 'header',
+            type: 'file-offer',
+            id: ++this.outgoingId,
             name: file.name,
             mime: file.type,
             size: file.size,
         });
 
+        // A legacy receiver may never respond. Let subsequent files proceed.
+        const timer = setTimeout(() => {
+            this.clearPending();
+            try {
+                this.sendJSON({ type: 'cancel', id: this.outgoingId });
+            } catch (error) {
+                console.error('[WebRTC] failed to cancel expired offer', { peerId: this.peerId, error });
+            }
+            this.onTransfer?.({ status: 'expired', name: file.name });
+            void this.dequeueFile();
+        }, 60_000);
+        this.pending = { file, timer };
+        this.publishTransfer();
+    }
+
+    private publishTransfer(): void {
+        const file = this.pending?.file ?? this.chunker?.file;
+        if (!file) return;
+        this.onTransfer?.({
+            status: this.pending ? 'waiting' : 'sending',
+            name: file.name,
+            size: file.size,
+            progress: this.outgoingProgress,
+            // The last chunk can no longer be recalled while awaiting confirmation.
+            canCancel: !this.chunker?.isFileEnd,
+        });
+    }
+
+    private clearPending() {
+        clearTimeout(this.pending?.timer);
+        this.pending = undefined;
+    }
+
+    private async startSending(file: File) {
+        this.clearPending();
+        this.bytesConfirmed = 0;
+        this.unconfirmed.clear();
         this.chunker = new FileChunker(
             file,
             (chunk) => this.sendRaw(chunk),
             (offset) => this.onPartitionEnd(offset),
         );
+        this.publishTransfer();
 
-        await this.chunker.nextPartition();
+        await this.sendPartitions();
     }
 
     private onPartitionEnd(offset: number){
-        this.sendJSON({ type: 'partition', offset });
+        this.unconfirmed.set(offset, { sentAt: performance.now(), confirmedBefore: this.bytesConfirmed });
+        this.sendJSON({ type: 'partition', id: this.outgoingId, offset });
     }
 
-    private onReceivedPartitionEnd(offset: number){
-        this.sendJSON({ type: 'partition-received', offset });
+    private onReceivedPartitionEnd(id: number, offset: number){
+        try {
+            this.sendJSON({ type: 'partition-received', id, offset });
+        } catch (error) {
+            console.error('[WebRTC] failed to send partition acknowledgement', { peerId: this.peerId, error });
+        }
     }
 
-    private async sendNextPartition() {
-        if (!this.chunker || this.chunker.isFileEnd) {
+    private async sendPartitions() {
+        const current = this.chunker;
+        if (!current || current.isFileEnd || current.isReading) {
             return;
         }
-        await this.chunker.nextPartition();
+        try {
+            // A confirmation can restart sending before this loop resumes, so check isReading again.
+            while (
+                this.chunker === current && !current.isFileEnd && !current.isReading
+                && current.bytesProcessed - this.bytesConfirmed < this.window
+            ) {
+                await current.nextPartition();
+            }
+            if (this.chunker === current && current.isFileEnd) this.publishTransfer();
+        } catch (error) {
+            if (this.chunker === current) this.failSend(current.file, error);
+        }
     }
 
-    private sendProgress(progress: number){
-        this.sendJSON({ type: 'progress', progress });
+    // Sizes the window from the measured speed and the shortest round trip seen on this connection.
+    private confirmPartition(offset: number): void {
+        const partition = this.unconfirmed.get(offset);
+        if (!partition) return;
+        this.unconfirmed.delete(offset);
+        this.bytesConfirmed = offset;
+
+        const delay = Math.max(1, performance.now() - partition.sentAt);
+        this.shortestDelay = Math.min(this.shortestDelay, delay);
+        this.bytesPerMs = Math.max(this.bytesPerMs * 0.98, (offset - partition.confirmedBefore) / delay);
+        const window = WINDOW_GAIN * this.bytesPerMs * this.shortestDelay;
+        this.window = Math.min(MAX_WINDOW, Math.max(MIN_WINDOW, window));
+    }
+
+    private failSend(file: File, error: unknown): void {
+        console.error('[WebRTC] file send failed', { peerId: this.peerId, error });
+        const hadActiveTransfer = this.chunker !== null;
+        this.clearPending();
+        this.chunker = null;
+        if (hadActiveTransfer) {
+            try {
+                this.sendJSON({ type: 'cancel', id: this.outgoingId });
+            } catch {
+                // Channel may already be closed; ignore best-effort cancel failure.
+            }
+        }
+        this.onTransfer?.({ status: 'failed', name: file.name });
+        void this.dequeueFile();
+    }
+
+    private sendProgress(id: number, progress: number){
+        try {
+            this.sendJSON({ type: 'progress', id, progress });
+        } catch (error) {
+            console.error('[WebRTC] failed to send transfer progress', { peerId: this.peerId, error });
+        }
     }
 
     private onDownloadProgress(progress: number){
         this.onProgress?.(progress);
     }
 
-    private onFileHeader(header: Extract<TransferMessage, { type: 'header' }>){
-        this.lastProgress = 0;
-        this.digester?.abort(new Error('new file header arrived before previous file completed'));
-        this.digester = new FileDigester({
-            name: header.name,
-            mime: header.mime,
-            size: header.size,
-        });
-
-        this.digester.done
-            .then((file) => {
-                this.onFileReceived?.(file);
-                this.sendJSON({ type: 'transfer-complete' });
-            })
-            .catch((error) => {
-            console.error('[WebRTC] file digester failed', { peerId: this.peerId, error });
-            });
+    private onOutgoingProgress(progress: number) {
+        if (!Number.isFinite(progress) || progress <= this.outgoingProgress || progress > 1) return;
+        this.outgoingProgress = progress;
+        this.onDownloadProgress(progress);
+        this.publishTransfer();
     }
 
-    private async onChunkReceived(chunk: ArrayBuffer | Blob){
-        if (!this.digester) {
+    private cancelIncoming() {
+        this.incoming?.controller.abort();
+        this.incoming = undefined;
+        this.digester?.abort();
+        this.digester = null;
+    }
+
+    private async receiveOffer(offer: Extract<TransferMessage, { type: 'file-offer' }>) {
+        const { id, name, size, mime } = offer;
+        if (!Number.isSafeInteger(id) || !Number.isSafeInteger(size) || size < 0 ||
+            typeof name !== 'string' || !name.trim() || (mime !== undefined && typeof mime !== 'string')) {
+            return;
+        }
+        this.cancelIncoming();
+        const controller = new AbortController();
+        this.incoming = { id, controller };
+        this.onStateChange?.();
+        const meta = { name, size, mime };
+        const accepted = await this.requestConsent(meta, controller.signal);
+        if (controller.signal.aborted) return;
+        if (!accepted) {
+            this.incoming = undefined;
+            try {
+                this.sendJSON({ type: 'decline', id });
+            } catch (error) {
+                console.error('[WebRTC] failed to send decline', { peerId: this.peerId, error });
+            }
+            this.onStateChange?.();
+            return;
+        }
+
+        this.lastProgress = 0;
+        try {
+            const digester = new FileDigester(meta);
+            digester.done.catch(() => {});
+            this.digester = digester;
+            this.sendJSON({ type: 'accept', id });
+            const file = await digester.done;
+            if (controller.signal.aborted) return;
+            this.onFileReceived?.(file);
+            // This acknowledges browser receipt only. Saving is a separate user action.
+            this.sendJSON({ type: 'file-received', id });
+        } catch (error) {
+            if (!controller.signal.aborted) {
+                console.error('[WebRTC] receive failed', error);
+                this.reportReceiveFailure(id);
+            }
+        } finally {
+            if (this.incoming?.controller === controller) {
+                this.digester?.abort();
+                this.digester = null;
+                this.incoming = undefined;
+                this.onStateChange?.();
+            }
+        }
+    }
+
+    // Not 'cancel': both sides count ids from 1, so that could stop the opposite transfer.
+    private reportReceiveFailure(id: number): void {
+        try {
+            this.sendJSON({ type: 'receive-failed', id });
+        } catch (error) {
+            console.error('[WebRTC] failed to report receive failure', { peerId: this.peerId, error });
+        }
+    }
+
+    private onChunkReceived(chunk: ArrayBuffer | Blob): void {
+        const { digester, incoming } = this;
+        if (!digester || !incoming) {
             console.warn('[WebRTC] received chunk without file header', { peerId: this.peerId });
             return;
         }
 
-        const asBuffer = chunk instanceof Blob ? await chunk.arrayBuffer() : chunk;
-        if (!asBuffer.byteLength) return;
+        const chunkSize = chunk instanceof Blob ? chunk.size : chunk.byteLength;
+        if (!chunkSize) return;
 
-        this.digester.unchunk(asBuffer);
-        const progress = this.digester.progress;
+        digester.unchunk(chunk);
+        const progress = digester.progress;
         this.onDownloadProgress(progress);
 
         if (progress - this.lastProgress < 0.01 && progress < 1) {
@@ -560,14 +954,14 @@ class FileTransfer {
         }
 
         this.lastProgress = progress;
-        this.sendProgress(progress);
+        this.sendProgress(incoming.id, progress);
     }
 
     private async onTransferCompletedByPeer(){
         this.onDownloadProgress(1);
         this.chunker = null;
-        this.busy = false;
         this.onTransferCompleted?.();
+        if (this.filesQueue.length === 0) this.onTransfer?.(null);
         await this.dequeueFile();
     }
 

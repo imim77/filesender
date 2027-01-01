@@ -5,13 +5,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
-	"sync"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/joho/godotenv"
 )
 
@@ -26,6 +27,13 @@ func run(ctx context.Context, stdout, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("failed to parse ICE servers")
 	}
+	allowedOrigins, err := parseAllowedOrigins(os.Getenv("WEB_URL"))
+	if err != nil {
+		return fmt.Errorf("invalid WEB_URL: %w", err)
+	}
+	if len(allowedOrigins) == 0 {
+		slog.Warn("WEB_URL is not set, so WebSocket connections from every website are accepted")
+	}
 	cfg := Config{
 		Host:               os.Getenv("HOST"),
 		Port:               os.Getenv("PORT"),
@@ -33,8 +41,9 @@ func run(ctx context.Context, stdout, stderr io.Writer) error {
 	}
 	core := NewCore()
 	go core.run()
+	upgrader := &websocket.Upgrader{CheckOrigin: checkOrigin(allowedOrigins)}
 	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		serveWs(core, w, r)
+		serveWs(core, upgrader, w, r)
 	})
 
 	srv := NewServer(cfg, wsHandler)
@@ -45,32 +54,25 @@ func run(ctx context.Context, stdout, stderr io.Writer) error {
 	}
 
 	fmt.Fprintf(stdout, "Signaling server starting on PORT :%s\n", cfg.Port)
+	serveErr := make(chan error, 1)
 	go func() {
 		log.Printf("Listening on %s\n", httpServer.Addr)
-		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			fmt.Fprintf(stderr, "error listening and serving: %s\n", err)
-		}
+		serveErr <- httpServer.ListenAndServe()
 	}()
 
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() { // waitgroup.go??? mozda im
-		defer wg.Done()
-		<-ctx.Done()
+	select {
+	case err := <-serveErr:
+		return fmt.Errorf("error listening and serving: %w", err)
+	case <-ctx.Done():
+	}
 
-		shutdownCtx := context.Background()
-		shutdownCtx, cancel := context.WithTimeout(shutdownCtx, 10*time.Second)
-		defer cancel()
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelShutdown()
 
-		if err := httpServer.Shutdown(shutdownCtx); err != nil {
-			fmt.Fprintf(stderr, "error shutting down http server: %s\n", err)
-		}
-	}()
-
-	wg.Wait()
-
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		fmt.Fprintf(stderr, "error shutting down http server: %s\n", err)
+	}
 	return nil
-
 }
 
 func main() {

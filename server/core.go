@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -49,6 +50,7 @@ type Core struct {
 	register   chan *Client
 	unregister chan *Client
 	sendToCh   chan Messeger
+	pongWait   time.Duration // a client that does not answer pings for this long is disconnected
 }
 
 func NewCore() *Core {
@@ -58,6 +60,7 @@ func NewCore() *Core {
 		register:   make(chan *Client),
 		unregister: make(chan *Client),
 		sendToCh:   make(chan Messeger),
+		pongWait:   defaultPongWait,
 	}
 }
 
@@ -109,8 +112,6 @@ func (c *Core) run() {
 			if client, ok := c.clients[id]; ok {
 				select {
 				case client.send <- msg:
-					fmt.Println(msg)
-					fmt.Printf("sending direct message: %s", msg)
 				default:
 					close(client.send)
 					delete(c.clients, id)
@@ -156,7 +157,8 @@ func (t targetWsServerCandidateMessage) getMsg() any {
 func (c *Core) sendTo(targetId string, msg WsClientMessage, cli *Client) {
 	id, err := uuid.Parse(targetId)
 	if err != nil {
-		slog.Error("error while parsing targetId", "error", err)
+		slog.Warn("dropping message with an invalid target", "type", msg.Type)
+		return
 	}
 	switch msg.Type {
 	case "OFFER":
@@ -171,6 +173,15 @@ func (c *Core) sendTo(targetId string, msg WsClientMessage, cli *Client) {
 	default:
 		slog.Error("unknown message type", "error", err)
 	}
+}
+
+// updateInfo replaces the client's info and returns a copy that is safe to share.
+func (c *Core) updateInfo(client *Client, info ClientInfoWithoutId) ClientInfo {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	client.info.ClientInfoWithoutId = info
+	return client.info
 }
 
 func (c *Core) getPeers(excludeId uuid.UUID) ([]ClientInfo, []*Client) {
