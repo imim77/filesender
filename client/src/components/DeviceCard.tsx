@@ -2,9 +2,9 @@ import { useRef } from 'react';
 import { clsx } from 'clsx';
 import type { ClientInfo } from '../services/signaling';
 import type { OutgoingTransfer } from '../services/webrtc';
-import { formatAmount, formatSize } from '../lib/fileSize';
 import { deviceLabel } from '../utilis/uaNames';
 import DeviceIcon from './DeviceIcon';
+import TransferProgress, { endedText, splitTransfer } from './TransferProgress';
 
 type DeviceCardProps = {
   peer: ClientInfo;
@@ -14,19 +14,11 @@ type DeviceCardProps = {
   onCancel: (peerId: string) => void;
 };
 
-const endedMessages = {
-  declined: 'Declined by recipient',
-  expired: 'No response, request expired',
-  canceled: 'Canceled',
-  failed: 'Send failed',
-};
-
 export default function DeviceCard({ peer, ready, transfer, onSendFiles, onCancel }: DeviceCardProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const model = deviceLabel(peer.deviceModel || peer.deviceType || 'Unknown device');
   const name = peer.alias || 'Unnamed device';
-  const active = transfer && 'canCancel' in transfer ? transfer : undefined;
-  const ended = transfer && !('canCancel' in transfer) ? transfer : undefined;
+  const { active, ended } = splitTransfer(transfer);
 
   return (
     <article
@@ -45,7 +37,7 @@ export default function DeviceCard({ peer, ready, transfer, onSendFiles, onCance
         <p>{model}</p>
         {ended && (
           <p className="@max-compact:text-[12px]" role="status">
-            {endedMessages[ended.status]} · {ended.name}
+            {endedText(ended)}
           </p>
         )}
       </div>
@@ -78,28 +70,7 @@ export default function DeviceCard({ peer, ready, transfer, onSendFiles, onCance
       />
       {active && (
         <div className="min-w-0 shrink-0 basis-full">
-          <div className="flex flex-wrap justify-between gap-1.5 text-[12px] tracking-caption text-[#565961] @compact:text-caption">
-            <span role="status">
-              {active.status === 'waiting' ? 'Waiting for the recipient to accept' : 'Sending'}
-              {' '}<strong className="font-medium wrap-anywhere text-[#292b30]">{active.name}</strong>
-            </span>
-            <span className="whitespace-nowrap tabular-nums">
-              {active.status === 'waiting' ? formatSize(active.size) : formatAmount(active.size, active.progress)}
-            </span>
-          </div>
-          {active.status === 'sending' && (
-            <div
-              className="mt-2 h-[5px] overflow-hidden rounded-full bg-[#e1e2e4] @compact:mt-2.5 @compact:h-1.5"
-              role="progressbar"
-              aria-label={`Sending ${active.name}`}
-              aria-valuenow={Math.round(active.progress * 100)}
-            >
-              <div
-                className="h-full rounded-full bg-primary transition-[width] duration-120 ease-linear motion-reduce:transition-none"
-                style={{ width: `${active.progress * 100}%` }}
-              />
-            </div>
-          )}
+          <TransferProgress transfer={active} />
         </div>
       )}
     </article>
