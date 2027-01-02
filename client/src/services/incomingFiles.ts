@@ -1,7 +1,7 @@
 import type { FileMeta, ReceivedFile } from './files';
 
 let nextId = 0;
-type Item = {
+export type Item = {
   id: number;
   sender: string;
   file: FileMeta;
