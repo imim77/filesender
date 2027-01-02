@@ -23,46 +23,37 @@ function Download({ file }: { file: ReceivedFile }) {
   );
 }
 
-export function IncomingFile({ item }: { item: Item }) {
+export function ReceivedItem({ item }: { item: Item }) {
   return (
     <div
       className="flex flex-col gap-3 rounded-2xl bg-secondary px-3.5 py-3 inset-ring inset-ring-[#2329420b]
         desktop:flex-row desktop:items-center desktop:gap-4 desktop:px-4"
     >
       <div className="min-w-0 flex-1 space-y-[3px] text-caption tracking-caption wrap-anywhere">
-        <p>{item.received ? 'Received from' : 'Incoming file from'} <bdi>{item.sender}</bdi></p>
+        <p>Received from <bdi>{item.sender}</bdi></p>
         <p className="text-base leading-[1.3] tracking-[-.02em] text-foreground"><bdi>{item.file.name}</bdi></p>
         <p className="tabular-nums">{formatSize(item.file.size)}</p>
       </div>
       <div className="grid shrink-0 grid-cols-2 gap-gutter desktop:flex">
-        {item.received ? (
-          <>
-            <Button variant="outline" className={quiet} aria-label={`Dismiss ${item.file.name}`} onClick={() => remove(item)}>Dismiss</Button>
-            <Download file={item.received} />
-          </>
-        ) : (
-          <>
-            <Button variant="outline" className={quiet} aria-label={`Decline ${item.file.name}`} onClick={() => item.decide?.(false)}>Decline</Button>
-            <Button className={pill} aria-label={`Accept ${item.file.name}`} onClick={() => item.decide?.(true)}>Accept</Button>
-          </>
-        )}
+        <Button variant="outline" className={quiet} aria-label={`Dismiss ${item.file.name}`} onClick={() => remove(item)}>Dismiss</Button>
+        {item.received && <Download file={item.received} />}
       </div>
     </div>
   );
 }
 
 export default function IncomingFiles() {
-  const items = useSyncExternalStore(subscribe, getItems, getItems);
+  const items = useSyncExternalStore(subscribe, getItems, getItems).filter(item => item.received);
   if (!items.length) return null;
   return (
     <section
-      aria-label="Incoming files"
+      aria-label="Received files"
       aria-live="polite"
       className="mb-gutter max-h-[45dvh] shrink-0 space-y-gutter overflow-y-auto rounded-panel bg-card p-2.5
         text-muted-foreground [scrollbar-width:thin] xs:p-3.5 desktop:max-h-[35dvh]"
     >
       {items.map(item => (
-        <IncomingFile key={item.id} item={item} />
+        <ReceivedItem key={item.id} item={item} />
       ))}
     </section>
   );

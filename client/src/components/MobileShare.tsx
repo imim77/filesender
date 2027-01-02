@@ -2,13 +2,13 @@ import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } fro
 import { ArrowUpRight, File as FileIcon, Plus, X } from 'lucide-react';
 import { clsx } from 'clsx';
 import { formatSize } from '../lib/fileSize';
-import { getItems, subscribe, type Item } from '../services/incomingFiles';
+import { getItems, subscribe } from '../services/incomingFiles';
 import type { ClientInfo } from '../services/signaling';
 import type { WebRTCControllerSnapshot } from '../services/webrtccontroller';
 import { deviceLabel } from '../utilis/uaNames';
 import DeviceIcon from './DeviceIcon';
 import { EmptyState } from './DeviceList';
-import { IncomingFile } from './IncomingFiles';
+import { ReceivedItem } from './IncomingFiles';
 import TransferProgress, { endedText, splitTransfer } from './TransferProgress';
 
 // Files that were chosen but not sent yet. There is no peer while another device is being chosen for them.
@@ -101,20 +101,6 @@ function Sheet({ view, children }: { view: string; children: ReactNode }) {
   );
 }
 
-function Requests({ items }: { items: Item[] }) {
-  return items.map(({ id, sender, file, decide }) => (
-    <div key={id} className="not-first:mt-5 not-first:border-t not-first:pt-5">
-      <h2 className={clsx(heading, 'wrap-anywhere')}><bdi>{sender}</bdi> wants to send you a file</h2>
-      <p className="mt-2.5 px-1.5 text-[18px] leading-[1.25] tracking-[-.027em] wrap-anywhere text-foreground"><bdi>{file.name}</bdi></p>
-      <p className="mt-0.5 px-1.5 text-caption tabular-nums">{formatSize(file.size)}</p>
-      <div className="mt-4.5 grid grid-cols-2 gap-2">
-        <button type="button" className={clsx(bigButton, quiet)} aria-label={`Decline ${file.name}`} onClick={() => decide?.(false)}>Decline</button>
-        <button type="button" className={clsx(bigButton, primary)} aria-label={`Accept ${file.name}`} onClick={() => decide?.(true)}>Accept</button>
-      </div>
-    </div>
-  ));
-}
-
 function Thumbnail({ file }: { file: File }) {
   const [url, setUrl] = useState('');
   useEffect(() => {
@@ -137,16 +123,14 @@ function Thumbnail({ file }: { file: File }) {
 
 export default function MobileShare({ state, device, draft, onDraftChange, onSendFiles, onCancel }: MobileShareProps) {
   const { peers, connectionStatus, peerConnectionState, transfers, myName } = state;
-  const items = useSyncExternalStore(subscribe, getItems, getItems);
-  const requests = items.filter(item => !item.received);
-  const received = items.filter(item => item.received);
+  const received = useSyncExternalStore(subscribe, getItems, getItems).filter(item => item.received);
   const inputRef = useRef<HTMLInputElement>(null);
   const pickingFor = useRef<ClientInfo>(undefined);
   const [selectedId, setSelectedId] = useState('');
 
   const isReady = (peer: ClientInfo) => peerConnectionState[peer.id] === 'connected';
   const selected = peers.find(peer => peer.id === selectedId) ?? peers[0];
-  const view = requests.length ? 'requests' : draft?.peer ? 'review' : 'send';
+  const view = draft?.peer ? 'review' : 'send';
 
   function pickFiles(peer: ClientInfo) {
     pickingFor.current = peer;
@@ -290,13 +274,8 @@ export default function MobileShare({ state, device, draft, onDraftChange, onSen
     <main className="flex h-dvh flex-col overflow-hidden">
       <Identity alias={myName} device={device} />
       <Sheet view={view}>
-        <div aria-live="polite" className={clsx(scrollArea, !requests.length && 'max-h-[35dvh] not-empty:mb-4')}>
-          <Requests items={requests} />
-          {view !== 'review' && received.length > 0 && (
-            <div className={clsx('space-y-gutter', requests.length > 0 && 'pt-5')}>
-              {received.map(item => <IncomingFile key={item.id} item={item} />)}
-            </div>
-          )}
+        <div aria-live="polite" className={clsx(scrollArea, 'max-h-[35dvh] space-y-gutter not-empty:mb-4')}>
+          {received.map(item => <ReceivedItem key={item.id} item={item} />)}
         </div>
         {view === 'review' && draft?.peer && renderReview(draft.peer, draft.files)}
         {view === 'send' && (selected ? renderSend(selected) : <EmptyState status={connectionStatus} />)}

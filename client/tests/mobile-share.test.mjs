@@ -10,7 +10,7 @@ const vite = await createServer({
 });
 after(() => vite.close());
 const { default: MobileShare } = await vite.ssrLoadModule('/src/components/MobileShare.tsx');
-const { getItems, offerDownload, remove, requestConsent } = await vite.ssrLoadModule('/src/services/incomingFiles.ts');
+const { getItems, offerDownload, remove } = await vite.ssrLoadModule('/src/services/incomingFiles.ts');
 
 const star = { id: 'star', alias: 'Star Gazer', deviceModel: 'macOS | Firefox' };
 const neo = { id: 'neo', alias: 'Neo Fang', deviceModel: 'Android | Chrome' };
@@ -80,18 +80,11 @@ test('shows how the last transfer ended', () => {
   assert.ok(button(html, 'Choose files for Star Gazer'));
 });
 
-test('puts a request first and keeps received files next to the devices', () => {
+test('keeps received files next to the devices and the chosen files', () => {
   offerDownload('Star Gazer', { name: 'old.pdf', size: 10, mime: '', blob: new Blob([]) });
   const idle = render();
   assert.ok(idle.includes('old.pdf') && idle.includes('Choose files for Star Gazer'));
-
-  const request = new AbortController();
-  void requestConsent('Neo Fang', { name: 'new.pdf', size: 20, mime: '' }, request.signal);
-  const asked = render({ draft: { peer: neo, files } });
-  assert.ok(asked.indexOf('new.pdf') < asked.indexOf('old.pdf'));
-  assert.ok(button(asked, 'Accept') && button(asked, 'Decline'));
-  assert.doesNotMatch(asked, /Choose files|notes\.txt/);
-
-  request.abort();
+  const review = render({ draft: { peer: neo, files } });
+  assert.ok(review.includes('old.pdf') && review.includes('notes.txt'));
   getItems().forEach(remove);
 });
