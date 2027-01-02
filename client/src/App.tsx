@@ -4,6 +4,7 @@ import IncomingFiles from './components/IncomingFiles';
 import MobileShare, { type Draft } from './components/MobileShare';
 import Navigation from './components/Navigation';
 import QuickShareLayout from './components/QuickShareLayout';
+import RequestDialog from './components/RequestDialog';
 import { useIsDesktop } from './hooks/useIsDesktop';
 import { useWebRTCController } from './hooks/useWebRTCController';
 import { WebRTCController } from './services/webrtccontroller';
@@ -29,13 +30,16 @@ export default function App() {
     onCancel: (peerId: string) => controller.cancelSend(peerId),
   };
 
-  if (!isDesktop) return <MobileShare {...share} draft={draft} onDraftChange={setDraft} />;
-
   return (
-    <div className="h-dvh flex-col overflow-auto px-gutter pb-gutter desktop:flex">
-      <Navigation />
-      <IncomingFiles />
-      <QuickShareLayout {...share} />
-    </div>
+    <>
+      {isDesktop ? (
+        <div className="h-dvh flex-col overflow-auto px-gutter pb-gutter desktop:flex">
+          <Navigation />
+          <IncomingFiles />
+          <QuickShareLayout {...share} />
+        </div>
+      ) : <MobileShare {...share} draft={draft} onDraftChange={setDraft} />}
+      <RequestDialog />
+    </>
   );
 }

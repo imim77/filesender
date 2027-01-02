@@ -10,7 +10,8 @@ const vite = await createServer({
 });
 after(() => vite.close());
 const { default: IncomingFiles } = await vite.ssrLoadModule('/src/components/IncomingFiles.tsx');
-const { offerDownload, requestConsent } = await vite.ssrLoadModule('/src/services/incomingFiles.ts');
+const { default: RequestDialog } = await vite.ssrLoadModule('/src/components/RequestDialog.tsx');
+const { getItems, offerDownload, requestConsent } = await vite.ssrLoadModule('/src/services/incomingFiles.ts');
 const { formatAmount, formatSize } = await vite.ssrLoadModule('/src/lib/fileSize.ts');
 
 test('formats sizes with decimal units', () => {
@@ -19,21 +20,34 @@ test('formats sizes with decimal units', () => {
   assert.equal(formatAmount(2_000_000, 0.25), '0.5 / 2 MB');
 });
 
-test('lists consent requests and received files with readable sizes', () => {
-  const render = () => renderToStaticMarkup(createElement(IncomingFiles));
-  assert.equal(render(), '');
+test('asks about one request at a time and lists received files separately', async () => {
+  const dialog = () => renderToStaticMarkup(createElement(RequestDialog));
+  const list = () => renderToStaticMarkup(createElement(IncomingFiles));
+  assert.equal(list(), '');
+  assert.doesNotMatch(dialog(), /Accept|Decline/);
 
   const request = new AbortController();
-  void requestConsent('Moon Walker', { name: 'notes.txt', size: 1540, mime: 'text/plain' }, request.signal);
+  const ask = (sender, name) => requestConsent(sender, { name, size: 1540, mime: 'text/plain' }, request.signal);
+  const first = ask('Moon Walker', 'notes.txt');
+  void ask('Neo Fang', 'later.txt');
   offerDownload('Star Gazer', { name: 'photo.jpg', size: 2_000_000, mime: 'image/jpeg', blob: new Blob([]) });
 
-  const html = render();
-  for (const text of ['Moon Walker', 'notes.txt', '1.5 KB', '>Accept<', '>Decline<',
-    'Star Gazer', 'photo.jpg', '2 MB', '>Dismiss<']) {
+  const html = dialog();
+  for (const text of ['Moon Walker', 'wants to send you a file', 'notes.txt', '1.5 KB', '>Accept<', '>Decline<', '1 more waiting']) {
     assert.ok(html.includes(text), text);
   }
-  assert.doesNotMatch(html, /bytes/);
+  assert.doesNotMatch(html, /later\.txt|photo\.jpg|bytes|<svg/);
 
+  const received = list();
+  for (const text of ['Star Gazer', 'photo.jpg', '2 MB', '>Dismiss<']) assert.ok(received.includes(text), text);
+  assert.doesNotMatch(received, /notes\.txt|Accept/);
+
+  getItems()[0].decide(true);
+  assert.equal(await first, true);
+  assert.ok(dialog().includes('later.txt'));
+  assert.doesNotMatch(dialog(), /more waiting/);
+
+  // The sender canceled.
   request.abort();
-  assert.doesNotMatch(render(), /Accept|Decline/);
+  assert.doesNotMatch(dialog(), /Accept|Decline/);
 });
