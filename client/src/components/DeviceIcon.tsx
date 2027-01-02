@@ -49,14 +49,15 @@ const colors = {
   desktop: 'from-[#62cef6] to-[#4663cf]',
 };
 
-export default memo(function DeviceIcon({ model }: { model: string }) {
+const defaultWidth = 'w-[35px] xs:w-10 desktop:w-[clamp(52px,8cqw,70px)] short:max-w-[54px]';
+
+export default memo(function DeviceIcon({ model, width = defaultWidth }: { model: string; width?: string }) {
   const type = deviceType(model);
   return (
     <span
       aria-hidden="true"
-      className="relative aspect-[1.19] w-[35px] flex-none rounded-[26%/31%] bg-[#f5f5f5] shadow-device
-        xs:w-10 desktop:w-[clamp(52px,8cqw,70px)] short:max-w-[54px]
-        after:absolute after:inset-[6%] after:rounded-[23%/27%] after:bg-gloss after:shadow-gloss"
+      className={`relative aspect-[1.19] flex-none rounded-[26%/31%] bg-[#f5f5f5] shadow-device
+        after:absolute after:inset-[6%] after:rounded-[23%/27%] after:bg-gloss after:shadow-gloss ${width}`}
     >
       <span className={`absolute inset-[2.5%] rounded-[inherit] bg-linear-151/srgb to-85% shadow-face ${colors[type]}`} />
       {icons[type]}

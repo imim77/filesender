@@ -14,7 +14,7 @@ const messages = {
   disconnected: ['Connection lost', 'Check your network connection. Filesender will try again automatically.'],
 };
 
-function EmptyState({ status }: { status: WebRTCControllerSnapshot['connectionStatus'] }) {
+export function EmptyState({ status }: { status: WebRTCControllerSnapshot['connectionStatus'] }) {
   const [title, description] = messages[status];
   return (
     <div className="grid justify-items-center px-4 py-[65px] text-center desktop:px-0 desktop:py-[clamp(35px,12cqw,112px)]" role="status">
